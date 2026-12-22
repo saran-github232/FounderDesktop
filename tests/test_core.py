@@ -1,0 +1,525 @@
+"""Comprehensive offline test suite covering schema, masking, policy, approvals, DPI, redaction, failures, and Reject/Stop."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image, ImageDraw
+
+from app.adapters.base import CaptureError, DesktopAdapter, InputBlockedError, crop_norm_to_screen_point
+from app.approvals import issue_approval_token, validate_and_consume_token
+from app.artifacts import ArtifactStore
+from app.controller import RunController
+from app.credentials import CredentialStore
+from app.gemini_client import GeminiAssistantClient, GeminiUnavailableError
+from app.models import (
+    CapturedFrame,
+    CaptureGeometry,
+    CropRect,
+    PermissionStatus,
+    PlannedAction,
+    Rect,
+    RunRecord,
+    StepRecord,
+    WindowInfo,
+    parse_planned_action,
+    utc_now_iso,
+)
+from app.policy import SafetyPolicy
+from app.redaction import (
+    apply_crop_and_masks,
+    compute_image_hash,
+    images_are_unchanged,
+    is_blank_or_uniform_image,
+    redact_secrets,
+    sanitize_action_payload,
+    sanitize_window_label,
+)
+from app.verifier import PracticeSnapshot, StepVerifier
+
+
+def _make_sample_img(color=(240, 240, 245), accent=(30, 80, 200)) -> Image.Image:
+    img = Image.new("RGB", (400, 300), color)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 50, 300, 110], fill=accent)
+    draw.rectangle([40, 140, 220, 180], fill=(255, 255, 255), outline=(90, 90, 100), width=2)
+    return img
+
+
+def _make_window(handle=101, pid=222, proc="PracticeWindow", elevated=False, is_practice=True) -> WindowInfo:
+    return WindowInfo(
+        handle=handle,
+        process_id=pid,
+        process_name=proc,
+        title="Secret Private Title Should Not Leak",
+        sanitized_label=sanitize_window_label(proc, handle, is_practice=is_practice),
+        client_rect_screen=Rect(100, 200, 400, 300),
+        dpi_scale=1.0,
+        is_elevated=elevated,
+        is_practice_window=is_practice,
+    )
+
+
+def _make_geom(ox=100, oy=200, w=400, h=300, iw=400, ih=300, dpi=1.0, backing=1.0) -> CaptureGeometry:
+    return CaptureGeometry(
+        client_origin_x=ox,
+        client_origin_y=oy,
+        client_width_logical=w,
+        client_height_logical=h,
+        image_width_px=iw,
+        image_height_px=ih,
+        dpi_scale=dpi,
+        backing_scale=backing,
+    )
+
+
+class FakeAdapter(DesktopAdapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.clicks: list[tuple[int, int]] = []
+        self.typed: list[str] = []
+        self.scrolls: list[tuple[int | None, int | None, int]] = []
+        self.released_count = 0
+        self.capture_granted = True
+        self.input_granted = True
+        self.protected = False
+        self.fg_handle = 101
+        self.current_img = _make_sample_img()
+        self.current_geom = _make_geom()
+        self.after_img = _make_sample_img(accent=(30, 180, 90))
+        self._capture_calls = 0
+
+    def platform_name(self) -> str:
+        return "FakeOS"
+
+    def check_permissions(self) -> tuple[PermissionStatus, PermissionStatus]:
+        return (
+            PermissionStatus("Capture", "capture", "granted" if self.capture_granted else "denied", "d", "w"),
+            PermissionStatus("Input", "input", "granted" if self.input_granted else "denied", "d", "w"),
+        )
+
+    def open_permission_settings(self, key: str) -> bool:
+        return True
+
+    def list_windows(self) -> list[WindowInfo]:
+        return [_make_window()]
+
+    def is_protected_desktop(self) -> bool:
+        return self.protected
+
+    def is_window_elevated(self, handle: int) -> bool:
+        return False
+
+    def get_foreground_handle(self) -> int:
+        return self.fg_handle
+
+    def get_window_geometry(self, handle: int) -> CaptureGeometry:
+        return self.current_geom
+
+    def restore_and_focus_window(self, handle: int) -> bool:
+        return self.fg_handle == handle
+
+    def capture_window_client(self, handle: int) -> CapturedFrame:
+        if not self.capture_granted:
+            raise CaptureError("Capture permission revoked.")
+        self._capture_calls += 1
+        img = self.current_img if self._capture_calls == 1 else self.after_img
+        return CapturedFrame(
+            window_handle=handle,
+            process_id=222,
+            frame_hash=compute_image_hash(img),
+            captured_at=time.monotonic(),
+            geometry=self.current_geom,
+            image=img,
+        )
+
+    def click_screen(self, x: int, y: int) -> None:
+        self.clicks.append((x, y))
+
+    def type_unicode_text(self, text: str) -> None:
+        self.typed.append(text)
+
+    def scroll_at(self, x: int | None, y: int | None, delta: int) -> None:
+        self.scrolls.append((x, y, delta))
+
+    def release_held_inputs(self) -> None:
+        self.released_count += 1
+
+    def register_emergency_hotkey(self, on_trigger):
+        return True, "ok"
+
+    def unregister_emergency_hotkey(self) -> None:
+        pass
+
+
+# 1. Schema validation & rejection tests (rules 14, 15, 24)
+def test_schema_accepts_prompt_example():
+    raw = (
+        '{"action":"type_text","target":"Practice field","text":"Hello, Founder Labs",'
+        '"expected_change":"Field shows Hello, Founder Labs","reason":"Enter the requested greeting"}'
+    )
+    act = parse_planned_action(raw)
+    assert act.action == "type_text"
+    assert act.text == "Hello, Founder Labs"
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        # Unknown field
+        {"action": "wait", "target": "UI", "expected_change": "none", "reason": "pause", "extra": 1},
+        # Out of range coordinates
+        {"action": "click", "target": "Btn", "expected_change": "open", "reason": "tap", "x": 1.2, "y": 0.5},
+        {"action": "click", "target": "Btn", "expected_change": "open", "reason": "tap", "x": -0.01, "y": 0.5},
+        # Missing coordinate
+        {"action": "click", "target": "Btn", "expected_change": "open", "reason": "tap", "x": 0.5},
+        # NaN / Inf
+        {"action": "click", "target": "Btn", "expected_change": "open", "reason": "tap", "x": float("nan"), "y": 0.5},
+        {"action": "click", "target": "Btn", "expected_change": "open", "reason": "tap", "x": float("inf"), "y": 0.5},
+        # Invalid action type
+        {"action": "run_shell", "target": "cmd", "expected_change": "run", "reason": "exec"},
+        # Multi-action array
+        [{"action": "wait", "target": "a", "expected_change": "b", "reason": "c"}],
+        # Multi-action wrapper dict
+        {"actions": [{"action": "wait"}]},
+        # Oversized text
+        {"action": "type_text", "target": "field", "text": "a" * 201, "expected_change": "x", "reason": "y"},
+        # Control char in text
+        {"action": "type_text", "target": "field", "text": "hi\x00there", "expected_change": "x", "reason": "y"},
+        # Zero or too-large scroll delta
+        {"action": "scroll", "target": "list", "scroll_delta": 0, "expected_change": "x", "reason": "y"},
+        {"action": "scroll", "target": "list", "scroll_delta": 50, "expected_change": "x", "reason": "y"},
+        # Wrong fields on done
+        {"action": "done", "target": "app", "expected_change": "x", "reason": "y", "text": "oops"},
+    ],
+)
+def test_schema_rejects_invalid_payloads(bad_payload):
+    with pytest.raises(ValueError):
+        parse_planned_action(bad_payload)
+
+
+# 2. Local masking & cropping tests (rule 12, 24)
+def test_masking_and_cropping_redacts_before_upload():
+    img = _make_sample_img(color=(255, 255, 255), accent=(255, 0, 0))
+    # Mask top-left red region, then crop tightly around it
+    masked, eff = apply_crop_and_masks(
+        img,
+        crop=CropRect(40, 50, 100, 60),
+        masks=[CropRect(40, 50, 100, 60)],
+    )
+    assert masked.size == (100, 60)
+    assert eff == CropRect(40, 50, 100, 60)
+    # Entire cropped region must now be dark mask color, zero bright red remaining
+    r, g, b = masked.getpixel((50, 30))
+    assert (r, g, b) == (24, 24, 28)
+
+
+def test_blank_and_unchanged_detection():
+    blank = Image.new("RGB", (300, 200), (0, 0, 0))
+    assert is_blank_or_uniform_image(blank) is True
+    sample = _make_sample_img()
+    assert is_blank_or_uniform_image(sample) is False
+    assert images_are_unchanged(sample, sample.copy()) is True
+    assert images_are_unchanged(sample, _make_sample_img(accent=(10, 200, 10))) is False
+
+
+# 3. Safety policy & limits tests (rules 20, 21, 24)
+def test_policy_blocks_sensitive_actions_and_apps():
+    pol = SafetyPolicy()
+    assert not pol.check_target_window(_make_window(proc="powershell.exe", is_practice=False)).allowed
+    assert not pol.check_target_window(_make_window(elevated=True, is_practice=False)).allowed
+
+    blocked_cases = [
+        PlannedAction(action="type_text", target="Password field", text="hunter2", expected_change="filled", reason="login"),
+        PlannedAction(action="click", target="Pay Now button", x=0.5, y=0.5, expected_change="paid", reason="checkout"),
+        PlannedAction(action="click", target="Send email", x=0.5, y=0.5, expected_change="sent", reason="notify"),
+        PlannedAction(action="click", target="Delete account", x=0.5, y=0.5, expected_change="gone", reason="remove"),
+        PlannedAction(action="type_text", target="box", text="rm -rf /", expected_change="wiped", reason="clean"),
+        PlannedAction(action="click", target="UAC prompt Allow", x=0.5, y=0.5, expected_change="elevated", reason="grant"),
+    ]
+    for act in blocked_cases:
+        dec = pol.check_action(act, window=_make_window())
+        assert dec.allowed is False
+        assert dec.hand_off_to_user is True
+
+
+def test_policy_hard_limits():
+    pol = SafetyPolicy(max_steps=10, max_unchanged_frames=2, max_run_seconds=120.0)
+    assert pol.check_run_limits(step_count=9, unchanged_frames=1, elapsed_seconds=60) is None
+    assert "10 steps" in (pol.check_run_limits(step_count=10, unchanged_frames=0, elapsed_seconds=1) or "")
+    assert "2 consecutive unchanged" in (pol.check_run_limits(step_count=1, unchanged_frames=2, elapsed_seconds=1) or "")
+    assert "120 seconds" in (pol.check_run_limits(step_count=1, unchanged_frames=0, elapsed_seconds=120) or "")
+
+
+# 4. Coordinate conversion across DPI scales, Retina 2x, crops, and multi-monitor origins (rules 19, 24)
+@pytest.mark.parametrize(
+    "geom,crop,x,y,expected",
+    [
+        # 100% scale, full frame
+        (_make_geom(ox=100, oy=200, w=400, h=300, iw=400, ih=300, dpi=1.0), CropRect(0, 0, 400, 300), 0.0, 0.0, (100, 200)),
+        # 100% scale, cropped
+        (_make_geom(ox=100, oy=200, w=400, h=300, iw=400, ih=300, dpi=1.0), CropRect(100, 50, 200, 100), 0.5, 0.5, (300, 300)),
+        # 150% DPI image (600x450 image over 400x300 logical client)
+        (_make_geom(ox=0, oy=0, w=400, h=300, iw=600, ih=450, dpi=1.5, backing=1.5), CropRect(0, 0, 600, 450), 1.0, 1.0, (399, 299)),
+        # 200% Retina macOS (800x600 image over 400x300 logical points) + negative secondary monitor origin
+        (_make_geom(ox=-1440, oy=100, w=400, h=300, iw=800, ih=600, dpi=2.0, backing=2.0), CropRect(200, 100, 400, 200), 0.5, 0.5, (-1240, 200)),
+    ],
+)
+def test_coordinate_conversion_scales_and_origins(geom, crop, x, y, expected):
+    assert crop_norm_to_screen_point(x, y, crop, geom) == expected
+
+
+# 5. Approval binding: focus change, frame change, geometry change, expiry, single-use replay (rules 19, 24)
+def test_approval_binding_and_invalidation():
+    img = _make_sample_img()
+    fhash = compute_image_hash(img)
+    geom = _make_geom()
+    act = PlannedAction(action="click", target="Save", x=0.5, y=0.5, expected_change="saved", reason="save")
+    tok = issue_approval_token(
+        run_id="r1",
+        window_handle=101,
+        process_id=222,
+        frame_hash=fhash,
+        action=act,
+        geometry=geom,
+        crop=CropRect(0, 0, 400, 300),
+        ttl_seconds=30.0,
+        now=100.0,
+    )
+
+    # Focus moved away
+    res_focus = validate_and_consume_token(
+        tok, run_id="r1", window_handle=101, process_id=222, current_frame_hash=fhash,
+        action=act, current_geometry=geom, foreground_handle=999, now=105.0,
+    )
+    assert res_focus.valid is False
+    assert "focus" in res_focus.reason.lower()
+
+    # Fresh token invalidated on geometry shift
+    tok2 = issue_approval_token(
+        run_id="r1", window_handle=101, process_id=222, frame_hash=fhash,
+        action=act, geometry=geom, crop=CropRect(0, 0, 400, 300), ttl_seconds=30.0, now=100.0,
+    )
+    shifted = _make_geom(ox=150)
+    assert not validate_and_consume_token(
+        tok2, run_id="r1", window_handle=101, process_id=222, current_frame_hash=fhash,
+        action=act, current_geometry=shifted, foreground_handle=101, now=105.0,
+    ).valid
+
+    # Fresh token invalidated on expiry
+    tok3 = issue_approval_token(
+        run_id="r1", window_handle=101, process_id=222, frame_hash=fhash,
+        action=act, geometry=geom, crop=CropRect(0, 0, 400, 300), ttl_seconds=10.0, now=100.0,
+    )
+    assert not validate_and_consume_token(
+        tok3, run_id="r1", window_handle=101, process_id=222, current_frame_hash=fhash,
+        action=act, current_geometry=geom, foreground_handle=101, now=120.0,
+    ).valid
+
+    # Valid once, then rejected on replay
+    tok4 = issue_approval_token(
+        run_id="r1", window_handle=101, process_id=222, frame_hash=fhash,
+        action=act, geometry=geom, crop=CropRect(0, 0, 400, 300), ttl_seconds=30.0, now=100.0,
+    )
+    assert validate_and_consume_token(
+        tok4, run_id="r1", window_handle=101, process_id=222, current_frame_hash=fhash,
+        action=act, current_geometry=geom, foreground_handle=101, now=105.0,
+    ).valid
+    assert not validate_and_consume_token(
+        tok4, run_id="r1", window_handle=101, process_id=222, current_frame_hash=fhash,
+        action=act, current_geometry=geom, foreground_handle=101, now=106.0,
+    ).valid
+
+
+# 6. Key redaction, typed value sanitization, window label privacy (rules 23, 24)
+def test_redaction_and_sanitization():
+    fake_key = "AIza" + "X" * 35
+    msg = f"Request failed with key={fake_key} bearer secretvalue123"
+    cleaned = redact_secrets(msg, extra_secrets=[fake_key])
+    assert fake_key not in cleaned
+    assert "AIza" not in cleaned
+    assert "secretvalue123" not in cleaned
+
+    act = PlannedAction(
+        action="type_text",
+        target="Practice field",
+        text="Private Greeting Value",
+        expected_change="updated",
+        reason="enter",
+    )
+    san = sanitize_action_payload(act)
+    assert "Private Greeting Value" not in json.dumps(san)
+    assert "REDACTED" in str(san["text"])
+
+    win_label = sanitize_window_label("notepad.exe", 555, is_practice=False)
+    assert "Secret" not in win_label
+    assert "notepad.exe" in win_label
+
+
+# 7. Simulated Gemini failures (invalid key, quota, network, missing model) — never switch providers (rule 01, 24)
+@pytest.mark.parametrize(
+    "err_text,expected_cat",
+    [
+        ("401 API_KEY_INVALID bad key", "auth"),
+        ("429 RESOURCE_EXHAUSTED quota exceeded", "quota"),
+        ("Connection timed out reaching endpoint", "network"),
+    ],
+)
+def test_gemini_error_classification_pauses_without_fallback(err_text, expected_cat):
+    def _bad_factory(_key):
+        class _FakeModels:
+            def list(self):
+                raise RuntimeError(err_text)
+
+            def generate_content(self, **_kwargs):
+                raise RuntimeError(err_text)
+
+        return SimpleNamespace(models=_FakeModels())
+
+    client = GeminiAssistantClient(client_factory=_bad_factory)
+    client.select_model("gemini-2.5-flash")
+    with pytest.raises(GeminiUnavailableError) as exc_info:
+        client.list_available_models("AIza" + "A" * 35)
+    assert exc_info.value.category == expected_cat
+    assert "paused" in str(exc_info.value).lower()
+
+
+def test_gemini_rejects_non_gemini_model():
+    client = GeminiAssistantClient(client_factory=lambda _k: None)
+    with pytest.raises(GeminiUnavailableError) as exc_info:
+        client.verify_selected_model("dummy", model_id="gpt-4o")
+    assert exc_info.value.category == "invalid_model"
+
+
+# 8. Reject, Stop, stale-response discard, revoked permissions, and practice end-to-end (rule 24)
+def test_reject_and_stop_produce_zero_input_and_discard_late_responses(tmp_path: Path):
+    adapter = FakeAdapter()
+    creds = CredentialStore()
+    creds.set_key("test-memory-key-1234", memory_only=True)
+
+    planned_json = json.dumps({
+        "action": "type_text",
+        "target": "Practice field",
+        "text": "Hello, Founder Labs",
+        "expected_change": "Field shows Hello, Founder Labs",
+        "reason": "Enter the requested greeting",
+    })
+
+    def _fake_factory(_k):
+        class _M:
+            def generate_content(self, **_kw):
+                return SimpleNamespace(text=planned_json)
+
+        return SimpleNamespace(models=_M())
+
+    gemini = GeminiAssistantClient(client_factory=_fake_factory)
+    gemini.select_model("gemini-2.5-flash")
+    store = ArtifactStore(runs_dir=tmp_path / "runs")
+    ctrl = RunController(adapter=adapter, credentials=creds, gemini=gemini, artifacts=store)
+    ctrl.input_enabled = True
+
+    win = _make_window()
+    run = ctrl.start_run(task="Enter greeting", window=win)
+    frame = adapter.capture_window_client(win.handle)
+
+    act, tok, _crop, _msg = ctrl.prepare_step_with_gemini(
+        expected_generation=ctrl.generation,
+        window=win,
+        captured_frame=frame,
+        crop=None,
+        masks=[],
+    )
+    assert act is not None and tok is not None
+
+    # Reject produces zero input
+    ctrl.reject_pending("rejected")
+    assert adapter.typed == [] and adapter.clicks == []
+    assert tok.revoked is True
+
+    # Emergency Stop cancels, releases held inputs, and discards late responses
+    stale_gen = ctrl.generation
+    ctrl.emergency_stop("user stop")
+    assert adapter.released_count == 1
+    assert ctrl.is_stale(stale_gen) is True
+    assert adapter.typed == [] and adapter.clicks == []
+
+    # Revoked capture permission blocks recapture
+    adapter.capture_granted = False
+    with pytest.raises(CaptureError):
+        adapter.capture_window_client(win.handle)
+
+
+def test_practice_window_deterministic_verification_and_artifacts(tmp_path: Path):
+    adapter = FakeAdapter()
+    creds = CredentialStore()
+    creds.set_key("test-memory-key-1234", memory_only=True)
+    gemini = GeminiAssistantClient(client_factory=lambda _k: None)
+    gemini.select_model("gemini-2.5-flash")
+    verifier = StepVerifier(gemini)
+
+    before_snap = PracticeSnapshot(field_text="", saved_text="", save_count=0, field_focused=True)
+    after_snap = PracticeSnapshot(field_text="Hello, Founder Labs", saved_text="", save_count=0, field_focused=True)
+    act = PlannedAction(
+        action="type_text",
+        target="Practice field",
+        text="Hello, Founder Labs",
+        expected_change="Field shows Hello, Founder Labs",
+        reason="Enter greeting",
+    )
+    ver = verifier.verify(
+        action=act,
+        before_crop=_make_sample_img(),
+        after_crop=_make_sample_img(accent=(10, 200, 10)),
+        api_key=None,
+        practice_before=before_snap,
+        practice_after=after_snap,
+        allow_gemini_verify=False,
+    )
+    assert ver.status == "passed"
+
+    # Artifact store persistence, export preview, 7-day cleanup, delete/clear
+    store = ArtifactStore(runs_dir=tmp_path / "runs", retention_days=7)
+    run = RunRecord(
+        run_id="testrun1",
+        task="Practice greeting with AIza" + "Z" * 35,
+        model_id="gemini-2.5-flash",
+        target_label="Practice Window (local)",
+        started_at=utc_now_iso(),
+        save_images_opted_in=True,
+        steps=[
+            StepRecord(
+                step_index=1,
+                timestamp=utc_now_iso(),
+                action_type="type_text",
+                target="Practice field",
+                expected_change="updated",
+                reason="enter",
+                sanitized_payload={"action": "type_text", "text": "[REDACTED text, 19 chars]"},
+                approval_decision="approved_once",
+                verification_status="passed",
+                verification_evidence=ver.evidence,
+            )
+        ],
+    )
+    run.steps[0].before_image_rel = store.save_step_image(run, 1, "before", _make_sample_img())
+    store.save_run(run)
+
+    preview = store.build_export_payload(run, fmt="md", include_images=True)
+    assert "AIza" not in preview["content"]
+    assert "REDACTED" in preview["content"]
+    assert len(preview["images"]) == 1
+
+    written = store.export_run(run, tmp_path / "exports", fmt="json", include_images=True)
+    assert len(written) == 2
+
+    # Age folder > 7 days and test automatic cleanup
+    old_folder = tmp_path / "runs" / "testrun1"
+    old_ts = time.time() - (8 * 86400)
+    os.utime(old_folder, (old_ts, old_ts))
+    assert store.cleanup_expired() == 1
+    assert store.list_runs() == []

@@ -1,0 +1,410 @@
+"""Permissions, Gemini model selection, credential storage, and emergency stop check tab."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.adapters.base import DesktopAdapter
+from app.artifacts import ArtifactStore
+from app.config import DEFAULT_HOTKEY_LABEL, format_safe_storage_label
+from app.credentials import CredentialStore
+from app.gemini_client import GeminiAssistantClient, GeminiUnavailableError, ModelOption
+from app.models import PermissionStatus
+
+_BADGE_COLORS = {
+    "granted": ("#dcfce7", "#166534", "READY"),
+    "denied": ("#fee2e2", "#991b1b", "DENIED"),
+    "unavailable": ("#fef3c7", "#92400e", "UNAVAILABLE"),
+    "preview_only": ("#fef3c7", "#92400e", "PREVIEW ONLY"),
+    "error": ("#fee2e2", "#991b1b", "ERROR"),
+}
+
+
+class _PermissionCard(QFrame):
+    def __init__(
+        self,
+        status: PermissionStatus,
+        *,
+        on_test,
+        on_open_settings,
+        on_recheck,
+    ) -> None:
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet(
+            "_PermissionCard { background: #ffffff; border: 1px solid #e4e4e7; border-radius: 8px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        title = QLabel(status.name)
+        title.setStyleSheet("font-weight: 600; font-size: 13px; color: #18181b;")
+        top.addWidget(title, 1)
+
+        bg, fg, label = _BADGE_COLORS.get(status.state, ("#e4e4e7", "#27272a", status.state.upper()))
+        self.badge = QLabel(label)
+        self.badge.setStyleSheet(
+            f"background: {bg}; color: {fg}; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;"
+        )
+        top.addWidget(self.badge)
+        layout.addLayout(top)
+
+        self.detail = QLabel(status.detail)
+        self.detail.setWordWrap(True)
+        self.detail.setStyleSheet("color: #3f3f46; font-size: 12px;")
+        layout.addWidget(self.detail)
+
+        why = QLabel(f"Why needed: {status.why_needed}")
+        why.setWordWrap(True)
+        why.setStyleSheet("color: #71717a; font-size: 11px;")
+        layout.addWidget(why)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        test_btn = QPushButton("Test")
+        test_btn.clicked.connect(lambda: on_test(status.key))
+        btn_row.addWidget(test_btn)
+
+        if status.can_open_settings:
+            settings_btn = QPushButton("Open Settings")
+            settings_btn.clicked.connect(lambda: on_open_settings(status.key))
+            btn_row.addWidget(settings_btn)
+
+        recheck_btn = QPushButton("Recheck")
+        recheck_btn.clicked.connect(lambda: on_recheck(status.key))
+        btn_row.addWidget(recheck_btn)
+        layout.addLayout(btn_row)
+
+
+class PermissionsTab(QWidget):
+    """Shows individual statuses for capture, input, Gemini, storage, and emergency stop."""
+
+    input_mode_changed = Signal(bool)
+    gemini_model_changed = Signal(str)
+    request_hotkey_test = Signal()
+    request_sample_preview = Signal()
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        adapter: DesktopAdapter,
+        credentials: CredentialStore,
+        gemini: GeminiAssistantClient,
+        artifacts: ArtifactStore,
+        get_hotkey_status,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._adapter = adapter
+        self._credentials = credentials
+        self._gemini = gemini
+        self._artifacts = artifacts
+        self._get_hotkey_status = get_hotkey_status
+        self._models_cache: list[ModelOption] = []
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+
+        # Header banner
+        banner = QFrame()
+        banner.setStyleSheet("background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 8px;")
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(14, 10, 14, 10)
+        self.mode_label = QLabel("Mode: PREVIEW ONLY (input disabled by default)")
+        self.mode_label.setStyleSheet("font-weight: 600; color: #92400e;")
+        bl.addWidget(self.mode_label, 1)
+
+        self.enable_input_cb = QCheckBox("Enable single-action approved input")
+        self.enable_input_cb.setChecked(False)
+        self.enable_input_cb.toggled.connect(self._on_toggle_input)
+        bl.addWidget(self.enable_input_cb)
+
+        sample_btn = QPushButton("Load Sample Preview")
+        sample_btn.clicked.connect(self.request_sample_preview.emit)
+        bl.addWidget(sample_btn)
+        outer.addWidget(banner)
+
+        # Gemini Configuration Box (exclusive provider — no switching)
+        gbox = QGroupBox("Gemini Access (Exclusive Provider — No Auto-Switching)")
+        gl = QVBoxLayout(gbox)
+        gl.setSpacing(8)
+
+        key_row = QHBoxLayout()
+        self.key_input = QLineEdit()
+        self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_input.setPlaceholderText("Enter Gemini API key (never logged or committed)")
+        key_row.addWidget(self.key_input, 1)
+
+        self.memory_only_cb = QCheckBox("Memory only")
+        key_row.addWidget(self.memory_only_cb)
+
+        save_key_btn = QPushButton("Save Key")
+        save_key_btn.clicked.connect(self._save_key)
+        key_row.addWidget(save_key_btn)
+
+        clear_key_btn = QPushButton("Clear Key")
+        clear_key_btn.clicked.connect(self._clear_key)
+        key_row.addWidget(clear_key_btn)
+        gl.addLayout(key_row)
+
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(260)
+        self.model_combo.currentIndexChanged.connect(self._on_model_combo_changed)
+        model_row.addWidget(QLabel("Selected Gemini model:"))
+        model_row.addWidget(self.model_combo, 1)
+
+        list_btn = QPushButton("List Available Models")
+        list_btn.clicked.connect(self._list_models)
+        model_row.addWidget(list_btn)
+
+        verify_btn = QPushButton("Verify Model (Synthetic Probe)")
+        verify_btn.clicked.connect(self._verify_model)
+        model_row.addWidget(verify_btn)
+        gl.addLayout(model_row)
+
+        info = self._credentials.inspect_backend()
+        self.vault_info_label = QLabel(f"Credential backend: {info.backend_name} — {info.detail}")
+        self.vault_info_label.setWordWrap(True)
+        self.vault_info_label.setStyleSheet("color: #52525b; font-size: 11px;")
+        gl.addWidget(self.vault_info_label)
+        outer.addWidget(gbox)
+
+        # Scrollable cards list
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._cards_container = QWidget()
+        self._cards_layout = QVBoxLayout(self._cards_container)
+        self._cards_layout.setContentsMargins(0, 0, 0, 0)
+        self._cards_layout.setSpacing(8)
+        scroll.setWidget(self._cards_container)
+        outer.addWidget(scroll, 1)
+
+        self.refresh_all()
+
+    def _on_toggle_input(self, checked: bool) -> None:
+        if checked:
+            cap_status, inp_status = self._adapter.check_permissions()
+            hk_ok, hk_msg = self._get_hotkey_status()
+            if cap_status.state != "granted" or inp_status.state != "granted":
+                self.enable_input_cb.blockSignals(True)
+                self.enable_input_cb.setChecked(False)
+                self.enable_input_cb.blockSignals(False)
+                QMessageBox.warning(
+                    self,
+                    "Permissions Required",
+                    "Capture and Input permissions must be granted before enabling input. Staying in preview mode.",
+                )
+                self.input_mode_changed.emit(False)
+                return
+            if not hk_ok:
+                reply = QMessageBox.warning(
+                    self,
+                    "Emergency Hotkey Warning",
+                    f"{hk_msg}\n\nSafety rule: input stays disabled if the emergency stop mechanism fails.",
+                    QMessageBox.StandardButton.Ok,
+                )
+                self.enable_input_cb.blockSignals(True)
+                self.enable_input_cb.setChecked(False)
+                self.enable_input_cb.blockSignals(False)
+                self.input_mode_changed.emit(False)
+                return
+            self.mode_label.setText("Mode: ARMED (each action still requires single-use approval)")
+            self.mode_label.setStyleSheet("font-weight: 600; color: #166534;")
+        else:
+            self.mode_label.setText("Mode: PREVIEW ONLY (input disabled)")
+            self.mode_label.setStyleSheet("font-weight: 600; color: #92400e;")
+        self.input_mode_changed.emit(checked)
+
+    def _save_key(self) -> None:
+        raw = self.key_input.text().strip()
+        if not raw:
+            QMessageBox.information(self, "Gemini API Key", "Enter a Gemini API key before saving.")
+            return
+        try:
+            mode = self._credentials.set_key(raw, memory_only=self.memory_only_cb.isChecked())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Input", str(exc))
+            return
+        self.key_input.clear()
+        self.status_message.emit(f"Gemini API key saved via {mode}.")
+        self.refresh_all()
+
+    def _clear_key(self) -> None:
+        self._credentials.clear_key()
+        self._gemini.select_model(None)
+        self.model_combo.clear()
+        self.status_message.emit("Gemini API key cleared from memory and OS vault.")
+        self.refresh_all()
+
+    def _list_models(self) -> None:
+        key = self._credentials.get_key()
+        try:
+            options = self._gemini.list_available_models(key)
+        except GeminiUnavailableError as exc:
+            QMessageBox.warning(self, "Gemini Unavailable", str(exc))
+            self.status_message.emit("AI work paused: Gemini model listing failed.")
+            return
+        self._models_cache = options
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for opt in options:
+            self.model_combo.addItem(f"{opt.model_id} — {opt.display_name}", opt.model_id)
+        self.model_combo.blockSignals(False)
+        if options:
+            chosen = options[0].model_id
+            self._gemini.select_model(chosen)
+            self.gemini_model_changed.emit(chosen)
+        self.status_message.emit(f"Found {len(options)} accessible Gemini models.")
+        self.refresh_all()
+
+    def _on_model_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        model_id = self.model_combo.itemData(idx)
+        if model_id:
+            self._gemini.select_model(str(model_id))
+            self.gemini_model_changed.emit(str(model_id))
+            self.refresh_all()
+
+    def _verify_model(self) -> None:
+        key = self._credentials.get_key()
+        model_id = self.model_combo.currentData() or self._gemini.selected_model
+        try:
+            probe = self._gemini.verify_selected_model(key, str(model_id) if model_id else None)
+        except GeminiUnavailableError as exc:
+            QMessageBox.warning(self, "Gemini Verification Failed", str(exc))
+            self.status_message.emit("Gemini verification failed; AI work paused.")
+            return
+        QMessageBox.information(
+            self,
+            "Gemini Model Verified",
+            f"Model '{self._gemini.verified_model}' passed the synthetic image + JSON schema probe.\n\n"
+            f"Response: dominant_color={probe.dominant_color!r}, has_shape={probe.has_shape}",
+        )
+        self.status_message.emit(f"Verified Gemini model: {self._gemini.verified_model}")
+        self.refresh_all()
+
+    def _handle_test(self, key: str) -> None:
+        if key == "capture":
+            cap, _ = self._adapter.check_permissions()
+            wins = self._adapter.list_windows()
+            QMessageBox.information(
+                self,
+                "Capture Test",
+                f"State: {cap.state}\nEligible visible windows: {len(wins)}\n{cap.detail}",
+            )
+        elif key == "input":
+            _, inp = self._adapter.check_permissions()
+            QMessageBox.information(self, "Input Test", f"State: {inp.state}\n{inp.detail}")
+        elif key == "gemini":
+            self._verify_model()
+        elif key == "storage":
+            ok, msg = self._artifacts.check_storage_writable()
+            QMessageBox.information(self, "Artifact Storage Test", f"Writable: {ok}\nPath: {format_safe_storage_label()}\n{msg}")
+        elif key == "stop":
+            self.request_hotkey_test.emit()
+        self.refresh_all()
+
+    def _handle_open_settings(self, key: str) -> None:
+        ok = self._adapter.open_permission_settings(key)
+        if not ok:
+            QMessageBox.information(
+                self,
+                "Open Settings",
+                "Could not open OS settings automatically. Navigate manually via System Settings / Privacy & Security.",
+            )
+
+    def _build_statuses(self) -> list[PermissionStatus]:
+        cap, inp = self._adapter.check_permissions()
+
+        has_key = self._credentials.has_key()
+        sel_model = self._gemini.selected_model
+        ver_model = self._gemini.verified_model
+        if ver_model:
+            gem = PermissionStatus(
+                name="Gemini Access (Exclusive AI Provider)",
+                key="gemini",
+                state="granted",
+                detail=f"API key present; model '{ver_model}' verified with synthetic image + schema probe.",
+                why_needed="Plans one structured step and verifies non-deterministic visual changes using Gemini only.",
+            )
+        elif has_key and sel_model:
+            gem = PermissionStatus(
+                name="Gemini Access (Exclusive AI Provider)",
+                key="gemini",
+                state="preview_only",
+                detail=f"API key present; model '{sel_model}' selected but not yet verified.",
+                why_needed="Plans one structured step and verifies visual changes. Click 'Verify Model' to test.",
+            )
+        elif has_key:
+            gem = PermissionStatus(
+                name="Gemini Access (Exclusive AI Provider)",
+                key="gemini",
+                state="preview_only",
+                detail="API key present. Click 'List Available Models' and select a Gemini model.",
+                why_needed="Required because automatic provider switching is disabled.",
+            )
+        else:
+            gem = PermissionStatus(
+                name="Gemini Access (Exclusive AI Provider)",
+                key="gemini",
+                state="denied",
+                detail="No Gemini API key configured. Enter your key above; AI work is paused until configured.",
+                why_needed="Exclusive provider for screen understanding, planning, and verification.",
+            )
+
+        ok_store, store_msg = self._artifacts.check_storage_writable()
+        storage = PermissionStatus(
+            name="Artifact Storage (Local Sanitized History)",
+            key="storage",
+            state="granted" if ok_store else "error",
+            detail=f"{format_safe_storage_label()} — {store_msg}",
+            why_needed="Stores sanitized timelines (no keys, raw typed text, or private titles) with 7-day cleanup.",
+        )
+
+        hk_ok, hk_msg = self._get_hotkey_status()
+        stop = PermissionStatus(
+            name=f"Emergency Stop ({DEFAULT_HOTKEY_LABEL} + Stop button)",
+            key="stop",
+            state="granted" if hk_ok else "error",
+            detail=hk_msg,
+            why_needed="Cancels pending requests, releases held inputs, and discards late responses immediately.",
+        )
+        return [cap, inp, gem, storage, stop]
+
+    def refresh_all(self) -> None:
+        while self._cards_layout.count():
+            item = self._cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for status in self._build_statuses():
+            card = _PermissionCard(
+                status,
+                on_test=self._handle_test,
+                on_open_settings=self._handle_open_settings,
+                on_recheck=lambda _k: self.refresh_all(),
+            )
+            self._cards_layout.addWidget(card)
+        self._cards_layout.addStretch(1)

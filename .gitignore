@@ -1,0 +1,28 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Packaging outputs
+build/
+dist/
+*.spec
+
+# Local runtime data & secrets (never commit)
+.env
+*.env
+runs/
+artifacts_data/
+*.log
+*.png
+*.jpg
+*.jpeg
+!docs/*.png
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
