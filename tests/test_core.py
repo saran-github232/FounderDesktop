@@ -912,6 +912,39 @@ def test_panel_toggle_and_security_pause_guard():
     win.close()
 
 
+def test_same_window_explorer_and_browser_tab_routing():
+    from app.system_actions import try_local_fast_route
+
+    # Same-window File Explorer navigation (new_window must NOT be True by default)
+    a1 = try_local_fast_route("open downloads in the same window")
+    assert a1 is not None and a1.action == "open_path" and a1.new_window is None
+    assert "downloads" in (a1.path or "").lower()
+
+    a2 = try_local_fast_route("open documents")
+    assert a2 is not None and a2.action == "open_path" and a2.new_window is None
+
+    # Explicit new window honored ONLY when asked
+    a3 = try_local_fast_route("open downloads in a new window")
+    assert a3 is not None and a3.action == "open_path" and a3.new_window is True
+
+    # Browser tab commands in SAME existing browser window
+    assert try_local_fast_route("open new tab").tab_action == "new_tab"
+    assert try_local_fast_route("new tab").tab_action == "new_tab"
+    assert try_local_fast_route("close tab").tab_action == "close_tab"
+    assert try_local_fast_route("reopen closed tab").tab_action == "reopen_tab"
+    assert try_local_fast_route("next tab").tab_action == "next_tab"
+    assert try_local_fast_route("previous tab").tab_action == "prev_tab"
+    assert try_local_fast_route("kotha tab open cheyi").tab_action == "new_tab"
+    assert try_local_fast_route("కొత్త ట్యాబ్ తెరువు").tab_action == "new_tab"
+
+    # URLs reuse same browser window by default; explicit new window sets flag
+    u1 = try_local_fast_route("open youtube")
+    assert u1 is not None and u1.action == "open_url" and u1.new_window is None
+    u2 = try_local_fast_route("open youtube in a new window")
+    assert u2 is not None and u2.action == "open_url" and u2.new_window is True
+
+
+
 
 
 

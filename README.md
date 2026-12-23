@@ -42,8 +42,11 @@ A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (t
 - **Local Memory & Adaptive Command Learning (`Local Memory` tab)**
   - Saves standing instructions, shortcut aliases (e.g., `"remember my project folder is C:\AndroidPro\FounderDesktop"`), and frequently used safe commands locally with automatic secret scrubbing.
   - Repeated safe commands execute straight from the local cache in **`< 1ms`** without waiting for a cloud round-trip. *(Stores local instructions, shortcuts, and habits read by Gemini; does not retrain neural network weights.)*
-- **Sub-Millisecond Local System Router**
-  - Instantly opens/closes ordinary apps (`Chrome`, `Edge`, `Brave`, `Firefox`, `File Explorer`, `Notepad`, `Calculator`, `Paint`, `VS Code`, `Settings`), opens verified safe folders/files (`Downloads`, `Documents`, `Desktop`, `Pictures`, `Videos`, `Music`, explicit paths — blocks `.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.msi`, `.reg`), and launches validated `http://` / `https://` URLs/searches.
+- **Sub-Millisecond Local System Router (Same-Window Reuse)**
+  - Instantly opens/closes ordinary apps (`Chrome`, `Edge`, `Brave`, `Firefox`, `File Explorer`, `Notepad`, `Calculator`, `Paint`, `VS Code`, `Settings`).
+  - **Same-window File Explorer navigation**: `"open downloads"` or `"open downloads in the same window"` reuses your existing File Explorer window via Windows `Shell.Application` COM `Navigate()` instead of spawning a new window (say `"in a new window"` if you want a separate window).
+  - **Same-window Browser Tabs & URLs**: `"open new tab"`, `"close tab"`, `"reopen tab"`, `"next tab"`, `"previous tab"` (and Telugu/Tanglish `"కొత్త ట్యాబ్ తెరువు"` / `"kotha tab open cheyi"`) operate inside your existing browser window via `Ctrl+T`/`Ctrl+W`/`Ctrl+Shift+T`/`Ctrl+Tab`. Opening URLs (`"open youtube"`, searches) also opens in a **new tab inside the same window** by default unless you ask `"in a new window"`.
+  - Blocks executable/script auto-launch (`.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.msi`, `.reg`).
 - **Automatic Gemini Setup & Gemini-to-Gemini Failover**
   - Stores your API key in **Windows Credential Manager** / **macOS Keychain** via `keyring` (with memory-only fallback).
   - Automatically discovers accessible Gemini models, prioritizes fast stable models (`flash-lite` → `flash` → `helium`), verifies with a synthetic image + schema probe, and **automatically fails over to the next best accessible Gemini model** on `404`/`429`/`503`/timeout (while never switching away from Google Gemini).

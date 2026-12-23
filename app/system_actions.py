@@ -186,6 +186,9 @@ def normalize_multilingual_command(command: str) -> str:
         return text
     # Direct script / phrase mappings (zero barriers for Telugu speakers!)
     replacements = [
+        ("కొత్త ట్యాబ్ తెరువు", "open new tab"),
+        ("కొత్త ట్యాబ్ ఓపెన్ చేయి", "open new tab"),
+        ("ట్యాబ్ మూసివేయి", "close tab"),
         ("క్రోమ్ తెరువు", "open chrome"),
         ("గూగుల్ క్రోమ్ తెరువు", "open google chrome"),
         ("క్రోమ్ మూసివేయి", "close chrome"),
@@ -235,15 +238,73 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
         return None
     low = re.sub(r"[.!?]+$", "", raw.lower()).strip()
 
+    # Detect explicit "in a new window" vs default "same window" reuse
+    wants_new_window = bool(re.search(r"\b(?:in\s+)?(?:a\s+)?new\s+window\b", low))
+    # Strip trailing filler phrases like "in the same window", "in this window", "in new tab", "here"
+    def _strip_window_qualifiers(s: str) -> str:
+        s = re.sub(
+            r"\s+(?:in\s+)?(?:the\s+|a\s+|this\s+)?(?:same\s+window|current\s+window|new\s+window|same\s+tab|new\s+tab|here|same\s+window\s+lo)\b",
+            "",
+            s,
+            flags=re.I,
+        )
+        s = re.sub(r"\s+same\s+window\s+lo\b", "", s, flags=re.I)
+        return s.strip()
+
+    low_clean = _strip_window_qualifiers(low)
+
+    # 0) Browser tab controls inside the SAME existing browser window (check BEFORE stripping qualifiers!)
+    if re.search(r"\b(?:open\s+(?:a\s+)?new\s+tab|new\s+tab|kotha\s+tab)\b", low):
+        return PlannedAction(
+            action="browser_tab",
+            target="New tab",
+            tab_action="new_tab",
+            expected_change="New tab opens in the current browser window",
+            reason="Opening a new tab inside the active browser window.",
+        )
+    if re.search(r"\b(?:reopen|restore)\s+(?:closed\s+)?tab\b", low):
+        return PlannedAction(
+            action="browser_tab",
+            target="Reopen tab",
+            tab_action="reopen_tab",
+            expected_change="Last closed tab reopens in the current browser window",
+            reason="Reopening last closed browser tab.",
+        )
+    if re.search(r"\bclose\s+(?:this\s+|the\s+|current\s+)?tab\b", low):
+        return PlannedAction(
+            action="browser_tab",
+            target="Close tab",
+            tab_action="close_tab",
+            expected_change="Active browser tab closes",
+            reason="Closing active browser tab.",
+        )
+    if re.search(r"\bnext\s+tab\b", low):
+        return PlannedAction(
+            action="browser_tab",
+            target="Next tab",
+            tab_action="next_tab",
+            expected_change="Switches to next browser tab",
+            reason="Switching to next tab.",
+        )
+    if re.search(r"\b(?:previous|prev)\s+tab\b", low):
+        return PlannedAction(
+            action="browser_tab",
+            target="Previous tab",
+            tab_action="prev_tab",
+            expected_change="Switches to previous browser tab",
+            reason="Switching to previous tab.",
+        )
+
     # 1) Exact user-learned alias
     if aliases:
         for phrase, target in aliases.items():
-            if low == f"open {phrase}" or low == phrase:
+            if low_clean == f"open {phrase}" or low_clean == phrase:
                 if target.startswith(("http://", "https://")):
                     return PlannedAction(
                         action="open_url",
                         target=phrase,
                         url=target,
+                        new_window=wants_new_window or None,
                         expected_change=f"Open saved shortcut '{phrase}'",
                         reason=f"Matched local memory shortcut for '{phrase}'.",
                     )
@@ -253,12 +314,13 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                         action="open_path",
                         target=p.name or str(p),
                         path=str(p),
+                        new_window=wants_new_window or None,
                         expected_change=f"Open saved folder/file '{p.name}'",
                         reason=f"Matched local memory shortcut for '{phrase}'.",
                     )
 
     # 2) Close ordinary app: "close chrome", "close google chrome", "exit notepad", "quit edge"
-    m_close = re.match(r"^(?:close|quit|exit|shut down)\s+(.+)$", low)
+    m_close = re.match(r"^(?:close|quit|exit|shut down)\s+(.+)$", low_clean)
     if m_close:
         app_key = resolve_app_key(m_close.group(1))
         if app_key:
@@ -272,18 +334,19 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
             )
 
     # 3) Search YouTube / Google directly
-    m_yt = re.match(r"^(?:open\s+youtube\s+and\s+search(?:\s+for)?|search\s+youtube\s+for|youtube\s+search)\s+(.+)$", low)
+    m_yt = re.match(r"^(?:open\s+youtube\s+and\s+search(?:\s+for)?|search\s+youtube\s+for|youtube\s+search)\s+(.+)$", low_clean)
     if m_yt:
         q = m_yt.group(1).strip()
         return PlannedAction(
             action="open_url",
             target=f"YouTube: {q[:60]}",
             url=f"https://www.youtube.com/results?search_query={quote_plus(q)}",
+            new_window=wants_new_window or None,
             expected_change="YouTube search results open in browser",
             reason=f"Fast-opening YouTube search for '{q[:50]}'.",
         )
 
-    m_gg = re.match(r"^(?:open\s+google\s+and\s+search(?:\s+for)?|search\s+google\s+for|search\s+for|google)\s+(.+)$", low)
+    m_gg = re.match(r"^(?:open\s+google\s+and\s+search(?:\s+for)?|search\s+google\s+for|search\s+for|google)\s+(.+)$", low_clean)
     if m_gg:
         q = m_gg.group(1).strip()
         if q not in ("chrome", "maps", "drive", "calendar"):
@@ -291,6 +354,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                 action="open_url",
                 target=f"Google: {q[:60]}",
                 url=f"https://www.google.com/search?q={quote_plus(q)}",
+                new_window=wants_new_window or None,
                 expected_change="Google search results open in browser",
                 reason=f"Fast-opening Google search for '{q[:50]}'.",
             )
@@ -298,7 +362,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
     # 4) Open known folder / explicit safe path / known app / known site
     m_open = re.match(r"^(?:open|launch|start|show|go to)\s+(.+)$", raw, re.I)
     if m_open:
-        target_raw = m_open.group(1).strip().strip('"').strip("'")
+        target_raw = _strip_window_qualifiers(m_open.group(1).strip().strip('"').strip("'"))
         target_low = re.sub(r"[.!?]+$", "", target_raw.lower()).strip()
 
         # Quick site
@@ -308,6 +372,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                 action="open_url",
                 target=target_low.title(),
                 url=sites[target_low],
+                new_window=wants_new_window or None,
                 expected_change=f"{target_low.title()} opens in browser",
                 reason=f"Fast-opening {target_low.title()}.",
             )
@@ -318,6 +383,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                 action="open_url",
                 target=target_low[:60],
                 url=target_raw,
+                new_window=wants_new_window or None,
                 expected_change="URL opens in browser",
                 reason="Fast-opening requested URL.",
             )
@@ -326,6 +392,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                 action="open_url",
                 target=target_low,
                 url=f"https://{target_low}",
+                new_window=wants_new_window or None,
                 expected_change=f"{target_low} opens in browser",
                 reason=f"Fast-opening {target_low}.",
             )
@@ -340,6 +407,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                 action="open_path",
                 target=f"{cleaned_folder.title()} folder",
                 path=str(fp),
+                new_window=wants_new_window or None,
                 expected_change=f"File Explorer opens {fp.name}",
                 reason=f"Opening your {cleaned_folder} folder locally.",
             )
@@ -352,6 +420,7 @@ def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) ->
                     action="open_path",
                     target=p.name or str(p),
                     path=str(p),
+                    new_window=wants_new_window or None,
                     expected_change=f"Open {p.name}",
                     reason=f"Opening verified local path.",
                 )
@@ -452,16 +521,155 @@ def execute_close_app(app_name: str) -> str:
     raise RuntimeError(f"Close not implemented on {sys.platform}.")
 
 
-def execute_open_path(path_str: str) -> str:
-    """Open a verified existing folder or non-executable file in File Explorer / Finder."""
+def _send_chord(vks: list[int]) -> None:
+    """Send a safe key chord (e.g., Ctrl+T) via Windows SendInput."""
+    import ctypes
+    import time
+    from app.adapters.windows import INPUT_KEYBOARD, KEYEVENTF_KEYUP, _INPUT, _KEYBDINPUT
+
+    events: list[_INPUT] = []
+    for vk in vks:
+        ev = _INPUT(type=INPUT_KEYBOARD)
+        ev.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0)
+        events.append(ev)
+    for vk in reversed(vks):
+        ev = _INPUT(type=INPUT_KEYBOARD)
+        ev.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP)
+        events.append(ev)
+    arr = (_INPUT * len(events))(*events)
+    ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+    time.sleep(0.05)
+
+
+def _find_open_browser_hwnd() -> int:
+    """Return the handle of an existing visible ordinary browser window, or 0."""
+    if sys.platform != "win32":
+        return 0
+    import win32gui
+    import win32process
+    from app.adapters.windows import BROWSER_PROCESS_NAMES, _get_process_image_name
+
+    fg = int(win32gui.GetForegroundWindow())
+    found: list[int] = []
+
+    def _cb(hwnd: int, _extra: object) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            pname = _get_process_image_name(pid).lower()
+            if pname in BROWSER_PROCESS_NAMES:
+                if hwnd == fg:
+                    found.insert(0, int(hwnd))
+                else:
+                    found.append(int(hwnd))
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(_cb, None)
+    return found[0] if found else 0
+
+
+def _focus_hwnd(hwnd: int) -> None:
+    import time
+    import win32con
+    import win32gui
+
+    if not hwnd:
+        return
+    try:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.09)
+    except Exception:
+        pass
+
+
+def execute_browser_tab(tab_action: str) -> str:
+    """Perform a tab action inside the SAME existing browser window (opens browser if none exists)."""
+    if sys.platform != "win32":
+        raise RuntimeError(f"browser_tab not implemented on {sys.platform}.")
+    VK_CONTROL = 0x11
+    VK_SHIFT = 0x10
+    VK_TAB = 0x09
+    VK_T = 0x54
+    VK_W = 0x57
+
+    hwnd = _find_open_browser_hwnd()
+    if not hwnd:
+        if tab_action == "new_tab":
+            execute_open_app("chrome")
+            return "Opened browser with a new tab."
+        return "No open browser window found."
+
+    _focus_hwnd(hwnd)
+    if tab_action == "new_tab":
+        _send_chord([VK_CONTROL, VK_T])
+        return "Opened a new tab in the same browser window."
+    if tab_action == "close_tab":
+        _send_chord([VK_CONTROL, VK_W])
+        return "Closed the active tab."
+    if tab_action == "reopen_tab":
+        _send_chord([VK_CONTROL, VK_SHIFT, VK_T])
+        return "Reopened the last closed tab."
+    if tab_action == "next_tab":
+        _send_chord([VK_CONTROL, VK_TAB])
+        return "Switched to the next tab."
+    if tab_action == "prev_tab":
+        _send_chord([VK_CONTROL, VK_SHIFT, VK_TAB])
+        return "Switched to the previous tab."
+    raise ValueError(f"Unknown tab_action: {tab_action}")
+
+
+def execute_open_path(path_str: str, *, new_window: bool = False) -> str:
+    """Open a verified folder or non-executable file.
+
+    For folders on Windows, REUSES an existing File Explorer window via Shell.Application
+    COM `Navigate()` by default — only opens a new window if none exists or `new_window=True`.
+    """
     ok, p, err = is_safe_open_path(path_str)
     if not ok or p is None:
         raise ValueError(err)
     if sys.platform == "win32":
         if p.is_dir():
+            if not new_window:
+                try:
+                    import pythoncom
+                    import win32com.client
+                    import win32gui
+
+                    pythoncom.CoInitialize()
+                    try:
+                        shell = win32com.client.Dispatch("Shell.Application")
+                        fg = int(win32gui.GetForegroundWindow())
+                        chosen = None
+                        for win in shell.Windows():
+                            try:
+                                hwnd = int(win.HWND)
+                                cls = win32gui.GetClassName(hwnd)
+                                if cls != "CabinetWClass":
+                                    continue
+                                if hwnd == fg:
+                                    chosen = win
+                                    break
+                                if chosen is None:
+                                    chosen = win
+                            except Exception:
+                                continue
+                        if chosen is not None:
+                            chosen.Navigate(str(p))
+                            _focus_hwnd(int(chosen.HWND))
+                            return f"Opened {p.name or str(p)} in the same File Explorer window."
+                    finally:
+                        pythoncom.CoUninitialize()
+                except Exception:
+                    pass
             subprocess.Popen(["explorer.exe", str(p)], close_fds=True)
-        else:
-            os.startfile(str(p))  # type: ignore[attr-defined]
+            return f"Opened {p.name or str(p)}."
+        os.startfile(str(p))  # type: ignore[attr-defined]
         return f"Opened {p.name or str(p)}."
     if sys.platform == "darwin":
         subprocess.Popen(["open", str(p)])
@@ -469,7 +677,58 @@ def execute_open_path(path_str: str) -> str:
     raise RuntimeError(f"Open path not implemented on {sys.platform}.")
 
 
-def execute_open_url(url: str) -> str:
+def execute_open_url(url: str, *, new_window: bool = False) -> str:
+    """Open a validated http/https URL — reuses existing browser window via new tab by default."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Only validated http/https URLs may be opened.")
+
+    if sys.platform == "win32" and not new_window:
+        hwnd = _find_open_browser_hwnd()
+        if hwnd:
+            try:
+                import time
+                import win32clipboard
+                from app.adapters.windows import WindowsDesktopAdapter
+
+                _focus_hwnd(hwnd)
+                _send_chord([0x11, 0x54])  # Ctrl+T (new tab in SAME window)
+                time.sleep(0.09)
+                # Copy URL to clipboard temporarily and Ctrl+V -> Enter (fast & reliable)
+                old_clip = None
+                try:
+                    win32clipboard.OpenClipboard()
+                    try:
+                        old_clip = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+                    except Exception:
+                        old_clip = None
+                    win32clipboard.EmptyClipboard()
+                    win32clipboard.SetClipboardText(url, win32clipboard.CF_UNICODETEXT)
+                finally:
+                    win32clipboard.CloseClipboard()
+                _send_chord([0x11, 0x56])  # Ctrl+V
+                time.sleep(0.05)
+                _send_chord([0x0D])  # Enter
+                # Restore previous clipboard if any
+                if old_clip is not None:
+                    try:
+                        time.sleep(0.15)
+                        win32clipboard.OpenClipboard()
+                        win32clipboard.EmptyClipboard()
+                        win32clipboard.SetClipboardText(old_clip, win32clipboard.CF_UNICODETEXT)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            win32clipboard.CloseClipboard()
+                        except Exception:
+                            pass
+                return "Opened in a new tab in the same browser window."
+            except Exception:
+                pass
+
     browsers = detect_installed_browsers()
     preferred = browsers[0][1] if browsers else None
     open_url_in_browser(url, preferred_exe=preferred)

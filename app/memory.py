@@ -157,13 +157,13 @@ class LocalMemoryStore:
         key = " ".join((command or "").strip().lower().split())[:120]
         if not key:
             return
-        allowed_keys = {"action", "target", "url", "app_name", "path", "expected_change", "reason"}
+        allowed_keys = {"action", "target", "url", "app_name", "path", "tab_action", "new_window", "expected_change", "reason"}
         safe_entry = {
-            k: redact_secrets(str(v))[:260]
+            k: redact_secrets(str(v))[:260] if not isinstance(v, bool) else v
             for k, v in action_dict.items()
             if k in allowed_keys and v is not None
         }
-        if safe_entry.get("action") not in ("open_url", "open_app", "close_app", "open_path"):
+        if safe_entry.get("action") not in ("open_url", "open_app", "close_app", "open_path", "browser_tab"):
             return
         prev = self.data.learned_commands.get(key)
         count = int(prev.get("count", 0)) + 1 if isinstance(prev, dict) else 1
@@ -179,7 +179,7 @@ class LocalMemoryStore:
             return None
         key = " ".join((command or "").strip().lower().split())[:120]
         entry = self.data.learned_commands.get(key)
-        if isinstance(entry, dict) and entry.get("action") in ("open_url", "open_app", "close_app", "open_path"):
+        if isinstance(entry, dict) and entry.get("action") in ("open_url", "open_app", "close_app", "open_path", "browser_tab"):
             return dict(entry)
         return None
 

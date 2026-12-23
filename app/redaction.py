@@ -67,6 +67,10 @@ def sanitize_action_payload(action: PlannedAction) -> dict[str, object]:
         from pathlib import Path
 
         payload["path"] = f"[folder/file: {Path(action.path).name}]"
+    if action.tab_action is not None:
+        payload["tab_action"] = action.tab_action
+    if action.new_window is not None:
+        payload["new_window"] = action.new_window
     if action.box_w is not None and action.box_h is not None:
         payload["box_w"] = round(action.box_w, 4)
         payload["box_h"] = round(action.box_h, 4)

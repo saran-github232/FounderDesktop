@@ -53,6 +53,7 @@ from app.memory import LocalMemoryStore
 from app.models import CapturedFrame, CropRect, OperatingMode, PlannedAction, WindowInfo
 from app.redaction import apply_crop_and_masks, redact_secrets
 from app.system_actions import (
+    execute_browser_tab,
     execute_close_app,
     execute_open_app,
     execute_open_path,
@@ -813,8 +814,10 @@ class MainWindow(QMainWindow):
 
     def _execute_local_action(self, action: PlannedAction, command: str) -> str:
         if action.action == "open_url" and action.url:
-            msg = execute_open_url(action.url)
+            msg = execute_open_url(action.url, new_window=bool(action.new_window))
             QTimer.singleShot(1200, self._select_open_browser_window)
+        elif action.action == "browser_tab" and action.tab_action:
+            msg = execute_browser_tab(action.tab_action)
         elif action.action == "open_app" and action.app_name:
             msg = execute_open_app(action.app_name)
             QTimer.singleShot(1200, self.refresh_windows)
@@ -822,7 +825,7 @@ class MainWindow(QMainWindow):
             msg = execute_close_app(action.app_name)
             QTimer.singleShot(500, self.refresh_windows)
         elif action.action == "open_path" and action.path:
-            msg = execute_open_path(action.path)
+            msg = execute_open_path(action.path, new_window=bool(action.new_window))
         else:
             raise ValueError(f"Unsupported local fast action: {action.action}")
         self.memory.record_command(command, msg)
@@ -1037,7 +1040,7 @@ class MainWindow(QMainWindow):
         if self.gemini.last_switch_note and self.gemini.selected_model:
             self._on_model_updated(self.gemini.selected_model)
             self._append_history(f"⇄ {self.gemini.last_switch_note}")
-        if action.action in ("open_url", "open_app", "close_app", "open_path"):
+        if action.action in ("open_url", "open_app", "close_app", "open_path", "browser_tab"):
             try:
                 msg = self._execute_local_action(action, command)
                 self.memory.learn_command(command, action.model_dump(exclude_none=True))
