@@ -137,6 +137,8 @@ class MainWindow(QMainWindow):
         self.overlay = ScreenAnnotationOverlay()
         self.hud = FloatingCommandHUD()
         self.hud.command_submitted.connect(self._on_hud_command)
+        self.hud.approve_clicked.connect(self._on_approve_once)
+        self.hud.reject_clicked.connect(lambda: self._on_reject("rejected"))
         self.hud.pause_clicked.connect(self._on_pause)
         self.hud.stop_clicked.connect(self._on_emergency_stop)
         self.hud.expand_clicked.connect(self._restore_from_hud)
@@ -819,7 +821,13 @@ class MainWindow(QMainWindow):
         masks_copy = list(self._masks)
 
         self.propose_btn.setEnabled(False)
-        self.hud.set_state("THINKING", f"Gemini planning: {task[:40]}", "#6366f1")
+        self.hud.set_state(
+            "THINKING",
+            f"Planning: {task}",
+            "#6366f1",
+            show_drawer=True,
+            active_pulse=True,
+        )
         self._set_status("Requesting next step from Gemini (off UI thread)...")
 
         def _work() -> object:
@@ -890,7 +898,7 @@ class MainWindow(QMainWindow):
             self.proposal_label.setText(f"<b>{action.action.upper()}</b>: {msg}")
             self._append_history(f"✓ {action.action}: {msg}")
             self._set_approval_buttons(False)
-            self.hud.set_state("DONE" if action.action == "done" else "PAUSED", msg, "#22c55e")
+            self.hud.set_state("DONE" if action.action == "done" else "PAUSED", msg, "#22c55e", show_drawer=True)
             return
 
         self._show_overlay_for_action(action, token)
@@ -910,7 +918,7 @@ class MainWindow(QMainWindow):
                 "<span style='color:#22d3ee;'>No mouse or keyboard input was sent — follow the overlay manually.</span>"
             )
             self._set_approval_buttons(False)
-            self.hud.set_state("GUIDING", f"Pointing at: {action.target}", "#22d3ee")
+            self.hud.set_state("GUIDING", f"Pointing at: {action.target} — {action.reason}", "#22d3ee", show_drawer=True, active_pulse=True)
             self.artifacts_tab.refresh()
             return
 
@@ -956,7 +964,14 @@ class MainWindow(QMainWindow):
             f"<b>Action:</b> <code>{action.action}</code> · <b>Expected:</b> {action.expected_change}"
             f"{extra}<br><b>Reason:</b> {action.reason}"
         )
-        self.hud.set_state("AWAITING APPROVAL", f"{action.action} on {action.target}", "#f59e0b")
+        self.hud.set_state(
+            "AWAITING APPROVAL",
+            f"{action.action} on {action.target} — {action.reason}",
+            "#f59e0b",
+            show_drawer=True,
+            show_approval=True,
+            active_pulse=True,
+        )
         self._set_approval_buttons(True)
 
     def _on_gemini_step_failed(self, err: str) -> None:

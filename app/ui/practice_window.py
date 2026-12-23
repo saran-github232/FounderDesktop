@@ -73,6 +73,10 @@ class PracticeWindow(QWidget):
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self.reset_button = QPushButton("Reset Practice Window")
+        self.reset_button.setStyleSheet(
+            "QPushButton { background: #1c2231; color: #e2e8f0; border: 1px solid #313b54; border-radius: 7px; padding: 6px 12px; font-weight: 500; }"
+            "QPushButton:hover { background: #262f45; color: #ffffff; }"
+        )
         self.reset_button.clicked.connect(self.reset)
         btn_row.addWidget(self.reset_button)
         layout.addLayout(btn_row)

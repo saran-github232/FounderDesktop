@@ -62,17 +62,18 @@ def crop_norm_to_screen_point(
 
 
 def create_sample_preview_image() -> Image.Image:
-    """Create a synthetic preview image when capture access is denied or unavailable."""
-    img = Image.new("RGB", (640, 360), (244, 245, 247))
+    """Create a dark-themed synthetic preview image (ASCII-safe, matches Studio UI)."""
+    img = Image.new("RGB", (640, 340), (13, 16, 24))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([20, 20, 620, 340], outline=(180, 188, 200), width=2, fill=(255, 255, 255))
-    draw.rectangle([40, 48, 600, 96], fill=(235, 240, 248))
-    draw.text((56, 66), "PREVIEW MODE — Sample Target Window (No Live Upload)", fill=(30, 45, 75))
-    draw.rectangle([60, 140, 420, 184], outline=(120, 130, 145), width=2, fill=(252, 252, 255))
-    draw.text((72, 156), "Practice field (blank)", fill=(125, 135, 150))
-    draw.rectangle([440, 140, 560, 184], fill=(40, 100, 220))
-    draw.text((482, 156), "Save", fill=(255, 255, 255))
-    draw.text((60, 230), "Grant capture/input permissions or pick an allowed window to inspect live.", fill=(95, 105, 120))
+    draw.rounded_rectangle([24, 24, 616, 316], radius=14, outline=(49, 59, 84), width=2, fill=(21, 25, 36))
+    draw.rounded_rectangle([44, 48, 596, 94], radius=8, fill=(28, 34, 49))
+    draw.text((62, 66), "PREVIEW MODE | Sample Target (No Live Upload)", fill=(165, 180, 252))
+    draw.rounded_rectangle([60, 140, 420, 184], radius=8, outline=(79, 70, 229), width=2, fill=(15, 18, 26))
+    draw.text((76, 157), "Practice field (blank)", fill=(148, 163, 184))
+    draw.rounded_rectangle([440, 140, 560, 184], radius=8, fill=(99, 102, 241))
+    draw.text((485, 157), "Save", fill=(255, 255, 255))
+    draw.text((60, 228), "Select a target window and click Capture Frame to inspect live.", fill=(100, 116, 139))
+    draw.text((60, 252), "Only the selected window client area is ever captured.", fill=(100, 116, 139))
     return img
 
 
