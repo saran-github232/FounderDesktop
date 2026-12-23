@@ -75,6 +75,8 @@ MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 VK_F12 = 0x7B
 VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
+MOD_ALT = 0x0001
 
 _SAFE_VK_MAP = {
     "enter": 0x0D,
@@ -220,6 +222,8 @@ class WindowsDesktopAdapter(DesktopAdapter):
         self._hotkey_registered = False
         self._hotkey_error = ""
         self._hotkey_id = 0xFD01
+        self._activate_hotkey_id = 0xFD02
+        self._activate_label = ""
 
     def platform_name(self) -> str:
         return "Windows"
@@ -707,8 +711,12 @@ class WindowsDesktopAdapter(DesktopAdapter):
         except Exception:
             pass
 
-    def register_emergency_hotkey(self, on_trigger: Callable[[], None]) -> tuple[bool, str]:
-        """Register global Ctrl+Shift+F12 hotkey on a dedicated message-loop thread."""
+    def register_emergency_hotkey(
+        self,
+        on_trigger: Callable[[], None],
+        on_activate: Callable[[], None] | None = None,
+    ) -> tuple[bool, str]:
+        """Register global Ctrl+Shift+F12 (stop) and optional Ctrl+Shift+Space (activate) hotkeys."""
         self.unregister_emergency_hotkey()
         ready = threading.Event()
         result: dict[str, object] = {"ok": False, "msg": ""}
@@ -727,8 +735,18 @@ class WindowsDesktopAdapter(DesktopAdapter):
                 ready.set()
                 return
 
+            act_registered = False
+            if on_activate is not None:
+                if user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE):
+                    act_registered = True
+                    self._activate_label = "Ctrl+Shift+Space"
+                elif user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE):
+                    act_registered = True
+                    self._activate_label = "Ctrl+Alt+Space"
+
+            extra = f" | Activate: {self._activate_label}" if act_registered else ""
             result["ok"] = True
-            result["msg"] = f"Global emergency hotkey {DEFAULT_HOTKEY_LABEL} active."
+            result["msg"] = f"Global emergency hotkey {DEFAULT_HOTKEY_LABEL} active.{extra}"
             self._hotkey_registered = True
             self._hotkey_error = ""
             ready.set()
@@ -736,13 +754,21 @@ class WindowsDesktopAdapter(DesktopAdapter):
             msg = wt.MSG()
             try:
                 while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY and msg.wParam == self._hotkey_id:
-                        try:
-                            on_trigger()
-                        except Exception:
-                            pass
+                    if msg.message == WM_HOTKEY:
+                        if msg.wParam == self._hotkey_id:
+                            try:
+                                on_trigger()
+                            except Exception:
+                                pass
+                        elif msg.wParam == self._activate_hotkey_id and on_activate is not None:
+                            try:
+                                on_activate()
+                            except Exception:
+                                pass
             finally:
                 user32.UnregisterHotKey(None, self._hotkey_id)
+                if act_registered:
+                    user32.UnregisterHotKey(None, self._activate_hotkey_id)
                 self._hotkey_registered = False
 
         self._hotkey_thread = threading.Thread(target=_loop, name="FounderDesktop-Hotkey", daemon=True)

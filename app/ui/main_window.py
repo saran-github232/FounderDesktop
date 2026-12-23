@@ -45,8 +45,16 @@ from app.controller import RunController
 from app.credentials import CredentialStore
 from app.gemini_client import GeminiAssistantClient, GeminiUnavailableError
 from app.live_session import GeminiLiveBridge
+from app.memory import LocalMemoryStore
 from app.models import CapturedFrame, CropRect, OperatingMode, PlannedAction, WindowInfo
 from app.redaction import apply_crop_and_masks, redact_secrets
+from app.system_actions import (
+    execute_close_app,
+    execute_open_app,
+    execute_open_path,
+    execute_open_url,
+    try_local_fast_route,
+)
 from app.ui.artifacts_tab import ArtifactsTab
 from app.ui.floating_hud import FloatingCommandHUD
 from app.ui.image_canvas import ImagePreviewCanvas, pil_to_qpixmap
@@ -128,6 +136,7 @@ class MainWindow(QMainWindow):
     """Primary Skydive-style desktop studio window for FounderDesktop."""
 
     _hotkey_triggered_signal = Signal()
+    _activate_hotkey_signal = Signal()
 
     def __init__(self, *, adapter: DesktopAdapter | None = None, headless_smoke: bool = False) -> None:
         super().__init__()
@@ -163,8 +172,10 @@ class MainWindow(QMainWindow):
         self.hud.tts_toggled.connect(self._on_tts_toggled)
         self.hud.quit_requested.connect(self._quit_app)
 
-        # Explicit browser control permission state (ALWAYS asks user before controlling browser!)
-        self.browser_control_granted: bool = False
+        self.memory = LocalMemoryStore()
+        # One-time approval state (persisted locally in memory.json once user grants!)
+        self.browser_control_granted: bool = bool(self.memory.data.session_trust_saved)
+        self.session_trusted: bool = bool(self.memory.data.session_trust_saved)
         self._pending_browser_command: str | None = None
         self._awaiting_browser_permission: bool = False
         self._queued_command: str | None = None
@@ -205,6 +216,7 @@ class MainWindow(QMainWindow):
         self._mode: OperatingMode = "preview"
 
         self._hotkey_triggered_signal.connect(self._on_emergency_stop)
+        self._activate_hotkey_signal.connect(self._on_activate_hotkey)
 
         # Live preview stream timer (1 FPS client-only preview when toggled on)
         self._live_timer = QTimer(self)
@@ -223,7 +235,13 @@ class MainWindow(QMainWindow):
         self.adapter.register_practice_handle(self.practice_window.window_handle())
 
         if not headless_smoke:
-            ok, msg = self.adapter.register_emergency_hotkey(lambda: self._hotkey_triggered_signal.emit())
+            try:
+                ok, msg = self.adapter.register_emergency_hotkey(
+                    lambda: self._hotkey_triggered_signal.emit(),
+                    on_activate=lambda: self._activate_hotkey_signal.emit(),
+                )
+            except TypeError:
+                ok, msg = self.adapter.register_emergency_hotkey(lambda: self._hotkey_triggered_signal.emit())
             self._hotkey_ok = ok
             self._hotkey_msg = msg
         else:
@@ -697,59 +715,83 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _on_activate_hotkey(self) -> None:
+        """Global Ctrl+Shift+Space activation: bring capsule forward and start listening."""
+        self.hud.position_top_center()
+        self.hud.show()
+        self.hud.raise_()
+        self.hud.activateWindow()
+        if not self.voice_recorder.is_recording:
+            self._on_hud_mic_toggle()
+
     def _get_browser_permission_status(self) -> tuple[bool, str]:
+        if self.session_trusted:
+            return True, "Approved once (saved locally). Fast open/close/browser commands run without repeated popups. Click Test to revoke."
         if self._installed_browsers:
             bname = self._installed_browsers[0][0]
-            if self.browser_control_granted:
-                return True, f"Allowed for this session ({bname}). Click Test to revoke."
-            return False, f"Not granted yet ({bname} detected). You will be asked before any browser action."
-        return self.browser_control_granted, (
-            "Allowed for default browser." if self.browser_control_granted else "Not granted yet."
-        )
+            return False, f"Not granted yet ({bname} detected). You will be asked once before any system/browser action."
+        return False, "Not granted yet."
 
     def _prompt_browser_permission_toggle(self) -> None:
-        if self.browser_control_granted:
+        if self.session_trusted or self.browser_control_granted:
             self.browser_control_granted = False
+            self.session_trusted = False
+            self.memory.data.session_trust_saved = False
+            self.memory.save()
             self._awaiting_browser_permission = False
             self.hud.set_approval_labels("Approve", "Reject")
-            self.hud.set_state("BROWSER REVOKED", "Browser control permission revoked.", "#f59e0b", show_drawer=True)
+            self.hud.set_state("REVOKED", "One-time permission revoked. Will ask again.", "#f59e0b", show_drawer=True)
             self.permissions_tab.refresh_all()
             return
         self._request_browser_permission(pending_command=None)
 
-    def _is_browser_command(self, cmd: str) -> bool:
-        return bool(
-            re.search(
-                r"\b(browser|chrome|edge|firefox|brave|open\s+web|open\s+site|open\s+url|open\s+http|"
-                r"website|youtube|google|github|reddit|wikipedia|gmail|search\s+for|search\s+on|look\s+up|"
-                r"browse|go\s+to\s+\S+\.\w+|visit\s+\S+\.\w+|open\s+[a-z0-9\-]+\.(?:com|org|net|io|dev|ai|edu))\b",
-                cmd,
-                re.I,
-            )
-        )
-
     def _request_browser_permission(self, pending_command: str | None) -> None:
-        bname = self._installed_browsers[0][0] if self._installed_browsers else "your default browser"
+        bname = self._installed_browsers[0][0] if self._installed_browsers else "your apps & browser"
         self._pending_browser_command = pending_command
         self._awaiting_browser_permission = True
-        self.hud.set_approval_labels("Allow Browser", "Deny")
+        self.hud.set_approval_labels("Allow Once (Auto)", "Deny")
         self.hud.set_state(
-            "BROWSER PERMISSION",
-            f"Allow FounderDesktop to open & control {bname}?",
+            "APPROVE ONCE",
+            f"Allow FounderDesktop to open/close safe apps, folders & {bname} automatically? "
+            "(Destructive/password/security actions still pause.)",
             "#f59e0b",
             show_drawer=True,
             show_approval=True,
             active_pulse=False,
         )
-        self.voice_speaker.speak(f"Can I open and control {bname}?")
+        self.voice_speaker.speak("Approve once to let me run safe apps, folders, and browser tasks automatically?")
 
-    def _select_open_browser_window(self) -> WindowInfo | None:
-        self.refresh_windows()
-        for w in self._windows:
-            if w.process_name.lower() in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe"):
-                self._selected_window = w
-                return w
-        return None
+    def _execute_local_action(self, action: PlannedAction, command: str) -> str:
+        if action.action == "open_url" and action.url:
+            msg = execute_open_url(action.url)
+            QTimer.singleShot(1200, self._select_open_browser_window)
+        elif action.action == "open_app" and action.app_name:
+            msg = execute_open_app(action.app_name)
+            QTimer.singleShot(1200, self.refresh_windows)
+        elif action.action == "close_app" and action.app_name:
+            msg = execute_close_app(action.app_name)
+            QTimer.singleShot(500, self.refresh_windows)
+        elif action.action == "open_path" and action.path:
+            msg = execute_open_path(action.path)
+        else:
+            raise ValueError(f"Unsupported local fast action: {action.action}")
+        self.memory.record_command(command, msg)
+        self._append_history(f"⚡ {msg}")
+        return msg
+
+    def _handle_memory_command(self, cmd: str) -> str | None:
+        m = re.match(r"^(?:remember(?:\s+that)?|save\s+note|learn)\s+(.+)$", cmd, re.I)
+        if not m:
+            return None
+        body = m.group(1).strip()
+        # Check alias syntax: "remember my folder is C:\..."
+        m_alias = re.match(r"^(.+?)\s+(?:is|means|=|->)\s+(.+)$", body, re.I)
+        if m_alias and (m_alias.group(2).strip().startswith(("http://", "https://")) or re.match(r"^[a-zA-Z]:\\", m_alias.group(2).strip())):
+            phrase, target = m_alias.group(1).strip(), m_alias.group(2).strip()
+            self.memory.set_alias(phrase, target)
+            return f"Saved local shortcut: '{phrase}'."
+        saved = self.memory.add_instruction(body)
+        return f"Saved to local memory: {saved[:80]}"
 
     def _on_hud_command(self, cmd: str) -> None:
         clean = (cmd or "").strip()
@@ -757,7 +799,29 @@ class MainWindow(QMainWindow):
             return
         self.task_input.setPlainText(clean)
 
-        # If model isn't ready yet, queue command and auto-connect Gemini seamlessly!
+        # 0) Local memory instruction saving (<10ms, zero cloud call!)
+        mem_reply = self._handle_memory_command(clean)
+        if mem_reply:
+            self._append_history(f"🧠 {mem_reply}")
+            self.hud.set_state("SAVED TO MEMORY", mem_reply, "#22c55e", show_drawer=True, active_pulse=False)
+            self.voice_speaker.speak(mem_reply)
+            return
+
+        # 1) Sub-second local fast-path (open/close Chrome, apps, File Explorer, folders, quick URLs!)
+        fast_action = try_local_fast_route(clean, aliases=self.memory.data.aliases)
+        if fast_action is not None:
+            if not self.session_trusted and not self.browser_control_granted:
+                self._request_browser_permission(pending_command=clean)
+                return
+            try:
+                msg = self._execute_local_action(fast_action, clean)
+                self.hud.set_state("DONE", msg, "#22c55e", show_drawer=True, active_pulse=False)
+                self.voice_speaker.speak(msg)
+            except Exception as exc:
+                self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+            return
+
+        # 2) Needs Gemini reasoning — queue seamlessly if model still connecting
         if not self.gemini.selected_model:
             if self.credentials.has_key():
                 self._queued_command = clean
@@ -772,67 +836,67 @@ class MainWindow(QMainWindow):
                 )
             return
 
-        # Browser commands ALWAYS check explicit browser permission first!
-        if self._is_browser_command(clean):
-            if not self.browser_control_granted:
-                self._request_browser_permission(pending_command=clean)
-                return
-            self._run_fast_browser_command(clean)
+        # Ask one-time approval before any system/browser control
+        if not self.session_trusted and not self.browser_control_granted:
+            self._request_browser_permission(pending_command=clean)
             return
 
-        # Ordinary window command: ensure a real target exists and avoid blocking behind off-screen dialog
+        # Browser/app fast Gemini router (single call, handles open_app/close_app/open_path/open_url!)
+        self._run_fast_browser_command(clean)
+
+    def _select_open_browser_window(self) -> WindowInfo | None:
         self.refresh_windows()
-        if self._selected_window is not None and not self.controller.input_enabled:
-            # Ask quick permission via HUD approve button or move to Approve mode cleanly
-            self._set_mode("approve")
-        self._on_ask_gemini()
+        for w in self._windows:
+            if w.process_name.lower() in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe"):
+                self._selected_window = w
+                return w
+        return None
 
     def _run_fast_browser_command(self, command: str) -> None:
         bname = self._installed_browsers[0][0] if self._installed_browsers else "default browser"
-        bexe = self._installed_browsers[0][1] if self._installed_browsers else None
         key = self.credentials.get_key()
         model_id = self.gemini.selected_model
-        self.hud.set_state("WORKING", f"Opening in {bname}...", "#6366f1", show_drawer=True, active_pulse=True)
+        mem_ctx = self.memory.format_prompt_context()
+        self.hud.set_state("WORKING", f"Executing: {command[:48]}", "#6366f1", show_drawer=True, active_pulse=True)
 
         def _work() -> object:
             return self.gemini.plan_fast_command(
                 api_key=key,
                 command=command,
                 browser_name=bname,
+                memory_context=mem_ctx,
                 model_id=model_id,
             )
 
         worker = _TaskWorker(_work)
         self._fast_worker = worker
-        worker.finished_ok.connect(lambda action: self._on_fast_browser_action(action, command, bname, bexe))
+        worker.finished_ok.connect(lambda action: self._on_fast_browser_action(action, command, bname, None))
         worker.failed.connect(self._on_gemini_step_failed)
         worker.start()
 
-    def _on_fast_browser_action(self, action: PlannedAction, command: str, bname: str, bexe: str | None) -> None:
-        if action.action == "open_url" and action.url:
+    def _on_fast_browser_action(self, action: PlannedAction, command: str, bname: str, _bexe: str | None) -> None:
+        if action.action in ("open_url", "open_app", "close_app", "open_path"):
             try:
-                from app.adapters.windows import open_url_in_browser
-
-                open_url_in_browser(action.url, preferred_exe=bexe)
+                msg = self._execute_local_action(action, command)
             except Exception as exc:
                 self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
                 return
-            msg = f"Opened {action.target} in {bname}."
-            self._append_history(f"🌐 {msg}")
             self.hud.set_state("DONE", msg, "#22c55e", show_drawer=True, active_pulse=False)
-            self.voice_speaker.speak(f"Opened {action.target}")
-            # Refresh windows briefly after launch so browser is ready for follow-up UI steps
-            QTimer.singleShot(1400, self._select_open_browser_window)
+            self.voice_speaker.speak(msg)
             return
 
-        # Not a direct URL — fall through to visual UI control on open browser window
+        # Not a direct local/browser action — fall through to visual UI control cleanly
+        # (NO repeated Consent modal when session_trusted is True!)
         bwin = self._select_open_browser_window()
-        if bwin is not None:
-            self._set_mode("approve")
+        if bwin is not None or self._selected_window is not None:
+            if self.session_trusted:
+                self._set_mode("auto")
+            else:
+                self._set_mode("approve")
             self.task_input.setPlainText(command)
             self._on_ask_gemini()
         else:
-            msg = action.reason or "Open your browser or rephrase with a website/search."
+            msg = action.reason or "Open the target app or try a simpler command."
             self.hud.set_state("READY", msg, "#f59e0b", show_drawer=True)
             self.voice_speaker.speak(msg)
 
@@ -1110,8 +1174,8 @@ class MainWindow(QMainWindow):
             return
         outgoing_img, _ = apply_crop_and_masks(frame.image, crop=self._crop, masks=self._masks)
 
-        # In Preview / Guide / Approve modes, show explicit outgoing consent dialog on each step
-        if self._mode != "auto" or not self._auto_loop_active:
+        # Skip repeated consent modal once user has granted one-time session approval
+        if not self.session_trusted and (self._mode != "auto" or not self._auto_loop_active):
             consent = OutgoingConsentDialog(
                 image=outgoing_img,
                 task=task,
@@ -1323,16 +1387,18 @@ class MainWindow(QMainWindow):
         if self._awaiting_browser_permission:
             self._awaiting_browser_permission = False
             self.browser_control_granted = True
+            self.session_trusted = True
+            self.memory.data.session_trust_saved = True
+            self.memory.save()
             self.hud.set_approval_labels("Approve", "Reject")
             self.permissions_tab.refresh_all()
             cmd = self._pending_browser_command
             self._pending_browser_command = None
-            bname = self._installed_browsers[0][0] if self._installed_browsers else "browser"
-            self._append_history(f"✓ Browser permission granted for {bname}.")
+            self._append_history("✓ One-time approval granted (saved locally).")
             if cmd:
-                self._run_fast_browser_command(cmd)
+                self._on_hud_command(cmd)
             else:
-                self.hud.set_state("READY", f"Browser control enabled for {bname}.", "#22c55e", show_drawer=True)
+                self.hud.set_state("READY", "Approved once! Safe tasks now run automatically.", "#22c55e", show_drawer=True)
             return
 
         if self._pending_token is None or self._pending_action is None or self._selected_window is None:

@@ -24,6 +24,9 @@ ActionType = Literal[
     "scroll",
     "highlight",
     "open_url",
+    "open_app",
+    "close_app",
+    "open_path",
     "wait",
     "done",
     "ask_user",
@@ -79,6 +82,8 @@ class PlannedAction(BaseModel):
     text: str | None = None
     key: str | None = None
     url: str | None = None
+    app_name: str | None = None
+    path: str | None = None
     scroll_delta: int | None = None
     box_w: float | None = None
     box_h: float | None = None
@@ -178,21 +183,31 @@ class PlannedAction(BaseModel):
         elif self.action == "open_url":
             if self.url is None:
                 raise ValueError("open_url requires a validated http/https url.")
-            if any(v is not None for v in (self.x, self.y, self.text, self.key, self.scroll_delta, self.box_w, self.box_h)):
+            if any(v is not None for v in (self.x, self.y, self.text, self.key, self.app_name, self.path, self.scroll_delta, self.box_w, self.box_h)):
                 raise ValueError("open_url must only include url.")
+        elif self.action in ("open_app", "close_app"):
+            if not self.app_name:
+                raise ValueError(f"{self.action} requires app_name.")
+            if any(v is not None for v in (self.x, self.y, self.text, self.key, self.url, self.path, self.scroll_delta, self.box_w, self.box_h)):
+                raise ValueError(f"{self.action} must only include app_name.")
+        elif self.action == "open_path":
+            if not self.path:
+                raise ValueError("open_path requires path.")
+            if any(v is not None for v in (self.x, self.y, self.text, self.key, self.url, self.app_name, self.scroll_delta, self.box_w, self.box_h)):
+                raise ValueError("open_path must only include path.")
         elif self.action == "scroll":
             if self.scroll_delta is None:
                 raise ValueError("scroll requires a small signed scroll_delta.")
-            if any(v is not None for v in (self.text, self.key, self.url, self.box_w, self.box_h)):
-                raise ValueError("scroll must not include text, key, url, or box dimensions.")
+            if any(v is not None for v in (self.text, self.key, self.url, self.app_name, self.path, self.box_w, self.box_h)):
+                raise ValueError("scroll must not include text, key, url, app_name, path, or box dimensions.")
             if (self.x is None) != (self.y is None):
                 raise ValueError("scroll must provide both x and y, or neither.")
         elif self.action in ("wait", "done", "ask_user"):
             if any(
                 v is not None
-                for v in (self.x, self.y, self.text, self.key, self.url, self.scroll_delta, self.box_w, self.box_h)
+                for v in (self.x, self.y, self.text, self.key, self.url, self.app_name, self.path, self.scroll_delta, self.box_w, self.box_h)
             ):
-                raise ValueError(f"{self.action} must not include coordinates, text, key, url, or scroll_delta.")
+                raise ValueError(f"{self.action} must not include coordinates, text, key, url, app_name, path, or scroll_delta.")
         return self
 
 
@@ -213,6 +228,8 @@ class GeminiActionSchema(BaseModel):
     text: str | None = Field(default=None, description="Exact bounded text to enter for type_text.")
     key: str | None = Field(default=None, description="Allowlisted single key for press_key (enter, tab, escape, backspace, space, arrows).")
     url: str | None = Field(default=None, description="Safe http:// or https:// URL for open_url.")
+    app_name: str | None = Field(default=None, description="Allowlisted ordinary app name for open_app/close_app (chrome, edge, explorer, notepad, calculator, paint, vscode, settings).")
+    path: str | None = Field(default=None, description="Existing safe folder or non-executable file path for open_path.")
     scroll_delta: int | None = Field(default=None, description="Small signed integer scroll notches (-10..10).")
     box_w: float | None = Field(default=None, description="Optional normalized [0,1] highlight box width.")
     box_h: float | None = Field(default=None, description="Optional normalized [0,1] highlight box height.")

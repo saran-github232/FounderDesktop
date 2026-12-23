@@ -238,9 +238,10 @@ class GeminiAssistantClient:
         api_key: str | None,
         command: str,
         browser_name: str | None = None,
+        memory_context: str = "",
         model_id: str | None = None,
     ) -> PlannedAction:
-        """Fast single-call Gemini router for browser/URL commands (no screenshot needed)."""
+        """Fast single-call Gemini router for safe local/browser commands (no screenshot needed)."""
         target_model = (model_id or self._selected_model or "").strip()
         if not target_model:
             raise GeminiUnavailableError(
@@ -249,13 +250,17 @@ class GeminiAssistantClient:
             )
         client = self._create_client(api_key)
         bname = browser_name or "default browser"
+        mem_block = f"\n\nLOCAL MEMORY:\n{memory_context}\n" if memory_context else ""
         sys_rules = (
-            f"You are a fast Gemini desktop assistant controlling {bname}. "
-            "If the user wants to open a website, search Google/YouTube/the web, or visit a URL, "
-            "return action='open_url' with a clean, exact https:// URL "
-            "(e.g., https://www.youtube.com/results?search_query=..., https://www.google.com/search?q=..., https://github.com). "
-            "If the user asks to click or type inside a specific local app window instead, return action='ask_user'. "
+            f"You are a super-fast Gemini local desktop agent controlling {bname} and ordinary Windows/macOS apps. "
+            "Choose the fastest safe single action:\n"
+            "- open_url: open a website or search (set url to a valid https:// URL).\n"
+            "- open_app: launch an ordinary app (app_name in: chrome, edge, brave, firefox, explorer, notepad, calculator, paint, vscode, settings).\n"
+            "- close_app: gracefully close an ordinary app (same app_name allowlist).\n"
+            "- open_path: open an existing safe folder or non-executable file (set path).\n"
+            "- ask_user: only if the request needs visual on-screen clicking/typing inside a window or is ambiguous.\n"
             "Never return javascript:, file:, shell commands, payments, sending, deletion, or security changes."
+            f"{mem_block}"
         )
         try:
             resp = client.models.generate_content(

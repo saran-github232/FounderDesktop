@@ -61,6 +61,12 @@ def sanitize_action_payload(action: PlannedAction) -> dict[str, object]:
 
         parsed = urlparse(action.url)
         payload["url"] = f"{parsed.scheme}://{parsed.netloc}/[path-redacted]" if parsed.path not in ("", "/") else action.url
+    if action.app_name is not None:
+        payload["app_name"] = action.app_name
+    if action.path is not None:
+        from pathlib import Path
+
+        payload["path"] = f"[folder/file: {Path(action.path).name}]"
     if action.box_w is not None and action.box_h is not None:
         payload["box_w"] = round(action.box_w, 4)
         payload["box_h"] = round(action.box_h, 4)

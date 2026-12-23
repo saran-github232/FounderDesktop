@@ -696,4 +696,48 @@ def test_open_url_validation_and_browser_detection():
             })
 
 
+def test_local_fast_route_memory_and_safe_paths(tmp_path: Path):
+    from app.memory import LocalMemoryStore
+    from app.system_actions import is_safe_open_path, try_local_fast_route
+
+    # Fast local routing (<1ms, zero cloud call!)
+    a_close = try_local_fast_route("Close Google Chrome")
+    assert a_close is not None and a_close.action == "close_app" and a_close.app_name == "chrome"
+
+    a_open = try_local_fast_route("open file explorer")
+    assert a_open is not None and a_open.action == "open_app" and a_open.app_name == "explorer"
+
+    a_yt = try_local_fast_route("open youtube and search lo-fi music")
+    assert a_yt is not None and a_yt.action == "open_url" and "youtube.com/results" in (a_yt.url or "")
+
+    a_folder = try_local_fast_route("open founderdesktop")
+    assert a_folder is not None and a_folder.action == "open_path"
+
+    # Script/executable safety block
+    bad_script = tmp_path / "evil.ps1"
+    bad_script.write_text("echo hi", encoding="utf-8")
+    ok, _p, _err = is_safe_open_path(str(bad_script))
+    assert ok is False
+
+    # Local memory store scrubs secrets and resolves aliases
+    mem = LocalMemoryStore(path=tmp_path / "memory.json")
+    mem.add_instruction("Always prefer Chrome with key AIza" + "Z" * 35)
+    mem.set_alias("my site", "https://github.com")
+    mem.data.session_trust_saved = True
+    mem.save()
+
+    reloaded = LocalMemoryStore(path=tmp_path / "memory.json")
+    assert reloaded.data.session_trust_saved is True
+    ctx = reloaded.format_prompt_context()
+    assert "AIza" not in ctx
+    assert "my site" in ctx
+
+    a_alias = try_local_fast_route("open my site", aliases=reloaded.data.aliases)
+    assert a_alias is not None and a_alias.action == "open_url" and a_alias.url == "https://github.com"
+
+    reloaded.clear()
+    assert not (tmp_path / "memory.json").exists()
+
+
+
 

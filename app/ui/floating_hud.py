@@ -217,6 +217,7 @@ class FloatingCommandHUD(QWidget):
 
         self.mic_btn = _MicButton()
         self.mic_btn.set_recording(False)
+        self.mic_btn.setToolTip("Speak command (or press Ctrl+Shift+Space from anywhere)")
         self.mic_btn.clicked.connect(self.mic_toggled.emit)
         prow.addWidget(self.mic_btn)
 
@@ -368,8 +369,8 @@ class FloatingCommandHUD(QWidget):
             "QMenu::item:selected { background: #6366f1; color: #ffffff; }"
         )
         menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
-        menu.addAction("Type Command", lambda: self._on_send_pressed())
-        menu.addAction("Browser Permission...", self.browser_perm_requested.emit)
+        menu.addAction("Type Command  (Ctrl+Shift+Space)", lambda: self._on_send_pressed())
+        menu.addAction("Session / Browser Permission...", self.browser_perm_requested.emit)
         menu.addSeparator()
         menu.addAction("Mode: Guide (Overlay)", lambda: self.mode_requested.emit("guide"))
         menu.addAction("Mode: Approve Each", lambda: self.mode_requested.emit("approve"))
