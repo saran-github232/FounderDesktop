@@ -58,6 +58,7 @@ from app.system_actions import (
 from app.ui.artifacts_tab import ArtifactsTab
 from app.ui.floating_hud import FloatingCommandHUD
 from app.ui.image_canvas import ImagePreviewCanvas, pil_to_qpixmap
+from app.ui.memory_tab import MemoryTab
 from app.ui.overlay_window import ScreenAnnotationOverlay
 from app.ui.permissions_tab import PermissionsTab
 from app.ui.practice_window import PracticeWindow
@@ -283,16 +284,21 @@ class MainWindow(QMainWindow):
             gemini=self.gemini,
             artifacts=self.artifacts,
             get_hotkey_status=lambda: (self._hotkey_ok, self._hotkey_msg),
+            memory=self.memory,
             get_browser_status=self._get_browser_permission_status,
             on_toggle_browser_perm=self._prompt_browser_permission_toggle,
         )
         self.permissions_tab.input_mode_changed.connect(self._on_input_mode_changed)
         self.permissions_tab.gemini_model_changed.connect(self._on_model_updated)
         self.permissions_tab.key_saved.connect(self._auto_select_gemini_model)
+        self.permissions_tab.permissions_changed.connect(self._sync_permissions_from_memory)
         self.permissions_tab.request_hotkey_test.connect(self._test_hotkey)
         self.permissions_tab.request_sample_preview.connect(self._load_sample_preview)
         self.permissions_tab.status_message.connect(self._set_status)
         self.stack.addWidget(self.permissions_tab)
+
+        self.memory_tab = MemoryTab(self.memory)
+        self.stack.addWidget(self.memory_tab)
 
         self.artifacts_tab = ArtifactsTab(self.artifacts)
         self.stack.addWidget(self.artifacts_tab)
@@ -325,7 +331,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(sub)
 
         self._nav_buttons: list[QPushButton] = []
-        for idx, text in enumerate(("⌘  Command Studio", "◈  Permissions & Gemini", "◫  Artifacts")):
+        for idx, text in enumerate(
+            ("⌘  Command Studio", "◈  Permissions & Gemini", "◉  Local Memory", "◫  Artifacts")
+        ):
             btn = QPushButton(text)
             btn.setObjectName("NavBtn")
             btn.clicked.connect(lambda _checked=False, i=idx: self._switch_page(i))
@@ -622,7 +630,15 @@ class MainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if idx == 2:
+            self.memory_tab.refresh()
+        elif idx == 3:
             self.artifacts_tab.refresh()
+
+    def _sync_permissions_from_memory(self) -> None:
+        self.browser_control_granted = self.memory.get_permission("browser") or self.memory.get_permission("auto_run")
+        self.session_trusted = self.memory.get_permission("auto_run")
+        self.voice_speaker.enabled = self.memory.get_permission("voice")
+        self.permissions_tab.sync_permission_checkboxes()
 
     def _set_mode(self, mode: OperatingMode) -> None:
         if mode in ("approve", "auto") and not self.controller.input_enabled:
@@ -807,14 +823,25 @@ class MainWindow(QMainWindow):
             self.voice_speaker.speak(mem_reply)
             return
 
-        # 1) Sub-second local fast-path (open/close Chrome, apps, File Explorer, folders, quick URLs!)
-        fast_action = try_local_fast_route(clean, aliases=self.memory.data.aliases)
+        # 1) Check learned local command cache (<1ms!) first, then rule-based fast router
+        learned = self.memory.lookup_learned_command(clean)
+        fast_action: PlannedAction | None = None
+        if learned is not None:
+            try:
+                learned_payload = {k: v for k, v in learned.items() if k != "count"}
+                fast_action = PlannedAction.model_validate(learned_payload)
+            except Exception:
+                fast_action = None
+        if fast_action is None:
+            fast_action = try_local_fast_route(clean, aliases=self.memory.data.aliases)
         if fast_action is not None:
             if not self.session_trusted and not self.browser_control_granted:
                 self._request_browser_permission(pending_command=clean)
                 return
             try:
                 msg = self._execute_local_action(fast_action, clean)
+                self.memory.learn_command(clean, fast_action.model_dump(exclude_none=True))
+                self.memory_tab.refresh()
                 self.hud.set_state("DONE", msg, "#22c55e", show_drawer=True, active_pulse=False)
                 self.voice_speaker.speak(msg)
             except Exception as exc:
@@ -875,9 +902,14 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_fast_browser_action(self, action: PlannedAction, command: str, bname: str, _bexe: str | None) -> None:
+        if self.gemini.last_switch_note and self.gemini.selected_model:
+            self._on_model_updated(self.gemini.selected_model)
+            self._append_history(f"⇄ {self.gemini.last_switch_note}")
         if action.action in ("open_url", "open_app", "close_app", "open_path"):
             try:
                 msg = self._execute_local_action(action, command)
+                self.memory.learn_command(command, action.model_dump(exclude_none=True))
+                self.memory_tab.refresh()
             except Exception as exc:
                 self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
                 return
@@ -1386,10 +1418,8 @@ class MainWindow(QMainWindow):
     def _on_approve_once(self) -> None:
         if self._awaiting_browser_permission:
             self._awaiting_browser_permission = False
-            self.browser_control_granted = True
-            self.session_trusted = True
-            self.memory.data.session_trust_saved = True
-            self.memory.save()
+            self.memory.set_all_permissions(True)
+            self._sync_permissions_from_memory()
             self.hud.set_approval_labels("Approve", "Reject")
             self.permissions_tab.refresh_all()
             cmd = self._pending_browser_command

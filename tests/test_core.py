@@ -739,5 +739,51 @@ def test_local_fast_route_memory_and_safe_paths(tmp_path: Path):
     assert not (tmp_path / "memory.json").exists()
 
 
+def test_gemini_failover_and_adaptive_memory(tmp_path: Path):
+    from app.memory import LocalMemoryStore
+
+    # 1. Gemini-to-Gemini failover on 503 (never switches to non-Gemini provider)
+    calls: list[str] = []
+
+    def _failover_factory(_k):
+        class _M:
+            def generate_content(self, model, **_kw):
+                calls.append(model)
+                if model == "gemini-3.8-flash":
+                    raise RuntimeError("503 UNAVAILABLE overloaded")
+                return SimpleNamespace(
+                    text=json.dumps({
+                        "action": "open_url",
+                        "target": "GitHub",
+                        "url": "https://github.com",
+                        "expected_change": "Opens GitHub",
+                        "reason": "Open GitHub",
+                    })
+                )
+
+        return SimpleNamespace(models=_M())
+
+    client = GeminiAssistantClient(client_factory=_failover_factory)
+    client.select_model("gemini-3.8-flash")
+    client.set_fallback_models(["gemini-3.8-flash", "gemini-3.5-flash-lite", "gpt-4o"])
+    act = client.plan_fast_command(api_key="test-key-1234", command="open github")
+    assert act.action == "open_url"
+    assert calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert client.selected_model == "gemini-3.5-flash-lite"
+    assert "Auto-switched" in client.last_switch_note
+
+    # 2. Persisted permission toggles + learned command cache + clear_memory_only
+    mem = LocalMemoryStore(path=tmp_path / "mem2.json")
+    mem.set_all_permissions(True)
+    mem.learn_command("Open   My Repo", {"action": "open_url", "target": "Repo", "url": "https://github.com", "expected_change": "ok", "reason": "ok"})
+    mem.learn_command("open my repo", {"action": "open_url", "target": "Repo", "url": "https://github.com", "expected_change": "ok", "reason": "ok"})
+    assert mem.lookup_learned_command("open my repo")["count"] == 2
+    mem.clear_memory_only()
+    assert mem.lookup_learned_command("open my repo") is None
+    assert mem.get_permission("browser") is True
+    assert mem.get_permission("auto_run") is True
+
+
+
 
 

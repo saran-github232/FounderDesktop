@@ -98,6 +98,7 @@ class PermissionsTab(QWidget):
     input_mode_changed = Signal(bool)
     gemini_model_changed = Signal(str)
     key_saved = Signal()
+    permissions_changed = Signal()
     request_hotkey_test = Signal()
     request_sample_preview = Signal()
     status_message = Signal(str)
@@ -110,6 +111,7 @@ class PermissionsTab(QWidget):
         gemini: GeminiAssistantClient,
         artifacts: ArtifactStore,
         get_hotkey_status,
+        memory=None,
         get_browser_status=None,
         on_toggle_browser_perm=None,
         parent: QWidget | None = None,
@@ -119,9 +121,11 @@ class PermissionsTab(QWidget):
         self._credentials = credentials
         self._gemini = gemini
         self._artifacts = artifacts
+        self._memory = memory
         self._get_hotkey_status = get_hotkey_status
         self._get_browser_status = get_browser_status
         self._on_toggle_browser_perm = on_toggle_browser_perm
+        self._perm_checkboxes: dict[str, QCheckBox] = {}
         self._models_cache: list[ModelOption] = []
 
         outer = QVBoxLayout(self)
@@ -193,6 +197,48 @@ class PermissionsTab(QWidget):
         gl.addWidget(self.vault_info_label)
         outer.addWidget(gbox)
 
+        # Persisted One-Time Desktop Permissions Toggle Center
+        if self._memory is not None:
+            pbox = QGroupBox("One-Time Desktop Permissions (Saved Locally — Toggle On Once)")
+            pl = QVBoxLayout(pbox)
+            pl.setSpacing(6)
+            perm_defs = [
+                ("capture", "Screen & Window Capture (client area + GPU browser fallback)"),
+                ("input", "Mouse & Keyboard Input (clicks, typing, scroll, safe nav keys)"),
+                ("browser", "Browser Control (open URLs, Chrome / Edge / Brave / Firefox)"),
+                ("apps", "Launch & Close Ordinary Apps (Chrome, Explorer, Notepad, Calc, VS Code, Settings)"),
+                ("files", "File Explorer & Safe Folders (verified non-executable folders/files)"),
+                ("voice", "Microphone & Local Voice Reply (in-memory mic VAD + SAPI TTS)"),
+                ("auto_run", "Auto-Run Without Repeated Consent Popups (one-time session approval)"),
+                ("memory", "Local Memory & Command Learning (instant <1ms repeat cache)"),
+            ]
+            from PySide6.QtWidgets import QGridLayout
+
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(18)
+            grid.setVerticalSpacing(6)
+            for idx, (pkey, plabel) in enumerate(perm_defs):
+                cb = QCheckBox(plabel)
+                cb.setChecked(self._memory.get_permission(pkey))
+                cb.toggled.connect(lambda checked, k=pkey: self._on_perm_toggle(k, checked))
+                self._perm_checkboxes[pkey] = cb
+                grid.addWidget(cb, idx // 2, idx % 2)
+            pl.addLayout(grid)
+
+            act_row = QHBoxLayout()
+            en_all = QPushButton("Enable All Safe Permissions")
+            en_all.setObjectName("SuccessBtn")
+            en_all.clicked.connect(lambda: self._set_all_perms(True))
+            act_row.addWidget(en_all)
+            rev_all = QPushButton("Revoke All")
+            rev_all.clicked.connect(lambda: self._set_all_perms(False))
+            act_row.addWidget(rev_all)
+            note = QLabel("UAC/elevation, shells, passwords, payments, sending & deletion stay protected.")
+            note.setStyleSheet("color: #64748b; font-size: 11px;")
+            act_row.addWidget(note, 1)
+            pl.addLayout(act_row)
+            outer.addWidget(pbox)
+
         # Scrollable cards list
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -205,6 +251,46 @@ class PermissionsTab(QWidget):
         outer.addWidget(scroll, 1)
 
         self.refresh_all()
+
+    def _on_perm_toggle(self, key: str, checked: bool) -> None:
+        if self._memory is None:
+            return
+        self._memory.set_permission(key, checked)
+        if key == "input":
+            self.enable_input_cb.blockSignals(True)
+            self.enable_input_cb.setChecked(checked)
+            self.enable_input_cb.blockSignals(False)
+            self.input_mode_changed.emit(checked)
+        self.permissions_changed.emit()
+        self.refresh_all()
+
+    def _set_all_perms(self, enabled: bool) -> None:
+        if self._memory is None:
+            return
+        self._memory.set_all_permissions(enabled)
+        for cb in self._perm_checkboxes.values():
+            cb.blockSignals(True)
+            cb.setChecked(enabled)
+            cb.blockSignals(False)
+        self.enable_input_cb.blockSignals(True)
+        self.enable_input_cb.setChecked(enabled)
+        self.enable_input_cb.blockSignals(False)
+        self.input_mode_changed.emit(enabled)
+        self.permissions_changed.emit()
+        self.status_message.emit(
+            "All safe desktop permissions enabled and saved locally."
+            if enabled
+            else "All desktop permissions revoked."
+        )
+        self.refresh_all()
+
+    def sync_permission_checkboxes(self) -> None:
+        if self._memory is None:
+            return
+        for k, cb in self._perm_checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(self._memory.get_permission(k))
+            cb.blockSignals(False)
 
     def _on_toggle_input(self, checked: bool) -> None:
         if checked:

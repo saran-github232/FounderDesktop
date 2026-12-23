@@ -2,7 +2,7 @@
 
 A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (tested) and macOS (untested until run on native macOS hardware).
 
-> **Exclusive Provider Rule**: FounderDesktop uses the official **Google Gen AI Python SDK (`google-genai`)** and Gemini models exclusively for voice understanding, fast browser command routing, screen understanding, step planning, and visual verification. Automatic provider switching is disabled — if Gemini is unavailable or unconfigured, AI work pauses and never substitutes another model.
+> **Exclusive Provider Rule**: FounderDesktop uses the official **Google Gen AI Python SDK (`google-genai`)** and Gemini models exclusively for voice understanding, fast browser command routing, screen understanding, step planning, and visual verification. Automatic **Gemini-to-Gemini** model failover switches to the next best accessible free-tier Gemini model if one returns `404`/`429`/`503`/timeout — never substituting a non-Gemini provider.
 
 ---
 
@@ -18,14 +18,27 @@ A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (t
   - Captures microphone audio **in memory only** via bundled `PySide6.QtMultimedia` (zero disk recordings, zero extra installs).
   - **Smart Voice Activity Detection (VAD)** automatically detects when you pause speaking (`1.25s` silence) and sends the audio directly to Gemini.
   - Speaks short replies back out loud via native Windows `SAPI.SpVoice` (`pywin32`) / macOS `say` (no extra cloud TTS provider).
-- **Explicit Browser Control Permission & Fast Command Routing**
-  - Detects installed browsers (`Google Chrome`, `Microsoft Edge`, `Brave`, `Firefox`) and **asks `Allow Browser` / `Deny` right beneath the capsule** before opening or controlling any browser.
-  - Validates and opens safe `http://` / `https://` URLs directly in your approved browser (`open_url`) in a single Gemini call (blocks `javascript:`, `file://`, shell characters, and disallowed schemes).
-  - Filters background OS overlay hosts (such as `NVIDIA Overlay.exe` and `TextInputHost.exe`) out of the window picker.
-  - Includes a safe **client-rect-only** fallback when `PrintWindow` returns a blank frame on GPU-accelerated browsers (only when that exact non-elevated target window is foregrounded — never full desktop).
-- **Automatic Gemini Setup & Schema Compatibility**
+- **One-Time Permissions Control Center (Toggle On Once)**
+  - In **Studio → Permissions & Gemini**, enable any or all of **8 persisted safe desktop permissions** saved locally in `%LOCALAPPDATA%\FounderDesktop\memory.json` (plus **`Enable All Safe Permissions`** / **`Revoke All`**):
+    1. Screen & Window Capture (client area + GPU browser fallback)
+    2. Mouse & Keyboard Input (clicks, double-click, typing, scrolling, safe nav keys)
+    3. Browser Control (open URLs, Chrome / Edge / Brave / Firefox)
+    4. Launch & Close Ordinary Apps (Chrome, Explorer, Notepad, Calc, Paint, VS Code, Settings)
+    5. File Explorer & Safe Folders (verified non-executable folders/files)
+    6. Microphone & Local Voice Reply (in-memory mic VAD + `SAPI.SpVoice` TTS)
+    7. Auto-Run Without Repeated Consent Popups (skips per-step consent modals after one-time approval)
+    8. Local Memory & Command Learning (instant `<1ms` repeat cache)
+- **Global Activation Shortcut: `Ctrl+Shift+Space`**
+  - Press **`Ctrl+Shift+Space`** from any app (auto-falls back to `Ctrl+Alt+Space` if occupied) to bring the top-center voice capsule forward and start listening immediately.
+  - Press **`Ctrl+Shift+F12`** or **`2× Esc`** anytime to stop immediately.
+- **Local Memory & Adaptive Command Learning (`Local Memory` tab)**
+  - Saves standing instructions, shortcut aliases (e.g., `"remember my project folder is C:\AndroidPro\FounderDesktop"`), and frequently used safe commands locally with automatic secret scrubbing.
+  - Repeated safe commands execute straight from the local cache in **`< 1ms`** without waiting for a cloud round-trip. *(Stores local instructions, shortcuts, and habits read by Gemini; does not retrain neural network weights.)*
+- **Sub-Millisecond Local System Router**
+  - Instantly opens/closes ordinary apps (`Chrome`, `Edge`, `Brave`, `Firefox`, `File Explorer`, `Notepad`, `Calculator`, `Paint`, `VS Code`, `Settings`), opens verified safe folders/files (`Downloads`, `Documents`, `Desktop`, `Pictures`, `Videos`, `Music`, explicit paths — blocks `.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.msi`, `.reg`), and launches validated `http://` / `https://` URLs/searches.
+- **Automatic Gemini Setup & Gemini-to-Gemini Failover**
   - Stores your API key in **Windows Credential Manager** / **macOS Keychain** via `keyring` (with memory-only fallback).
-  - Automatically lists accessible Gemini models, skips unavailable/503 models, prioritizes fast stable models (`flash-lite` → `flash` → `helium`), and verifies with a synthetic image + schema probe.
+  - Automatically discovers accessible Gemini models, prioritizes fast stable models (`flash-lite` → `flash` → `helium`), verifies with a synthetic image + schema probe, and **automatically fails over to the next best accessible Gemini model** on `404`/`429`/`503`/timeout (while never switching away from Google Gemini).
   - Outbound Gemini `response_schema` models omit `additionalProperties` for REST compatibility while strict extra-field rejection remains enforced locally in `PlannedAction`.
 - **4 Operating Modes & Full Studio Dashboard**
   - **Preview**: Read-only client-area capture, crop, and local privacy masking (default on startup).
@@ -94,7 +107,10 @@ flowchart TD
 | `app/ui/floating_hud.py` | Ultra-compact `196 × 44 px` top-center voice capsule, resting/moving 5-bar wave indicator, morphing mic button, compact response/approval bubble |
 | `app/ui/overlay_window.py` | Transparent click-through on-screen highlight & reticle overlay |
 | `app/ui/main_window.py` | Full dark Studio dashboard, auto-model probing, command queueing, browser permission gate, voice orchestration |
-| `app/ui/permissions_tab.py` | 6 permission cards (Capture, Input, Browser Control, Gemini Access, Artifact Storage, Emergency Stop) + API key & model picker |
+| `app/memory.py` | `LocalMemoryStore`: persisted 8 permission toggles, standing instructions, aliases, `<1ms` learned command cache, secret scrubbing |
+| `app/system_actions.py` | Sub-millisecond local router & executor for safe `open_app`, `close_app`, `open_path`, `open_url` (blocks scripts/executables) |
+| `app/ui/memory_tab.py` | Dedicated **Local Memory** tab to manage instructions, shortcut aliases, and learned commands |
+| `app/ui/permissions_tab.py` | 8 persisted one-time permission toggles (`Enable All` / `Revoke All`), status cards, API key & Gemini model picker |
 | `app/ui/artifacts_tab.py` | Timeline viewer, redacted before/after images, export preview, delete/clear |
 | `app/ui/practice_window.py` | Isolated dark local Practice Lab (`text_field` + `Save` + `Reset`) |
 | `app/ui/theme.py` | Shared obsidian & indigo design system |
@@ -170,9 +186,11 @@ chmod +x scripts/setup.sh scripts/launch.sh
 ## Verification Status & Known Limitations
 
 - **Verified on Windows 11 x64**:
-  - `pytest -v`: **37 passed**
+  - `pytest -v`: **39 passed** (includes Gemini-to-Gemini failover, adaptive memory cache, 8 persisted permission toggles, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
+  - Global hotkeys: `Ctrl+Shift+Space` (activate) & `Ctrl+Shift+F12` (emergency stop) both registered live
+  - Local fast-route benchmark: `0.713ms` (`Close Google Chrome`)
   - Live Gemini verification with user key: `gemini-3.5-flash-lite` (`4.20s` probe) & `gemini-4-helium` (`10.38s` probe), `plan_fast_command` returned exact `open_url` JSON (`6.06s`)
-  - Live `PrintWindow` capture (`650×325`, `1.25×` DPI), `RegisterHotKey` (`Ctrl+Shift+F12`), `QtMultimedia` microphone input, `SAPI.SpVoice` TTS (`2` voices), tiny `196×44` capsule rest/motion wave check, and inline browser permission gate.
+  - Live `PrintWindow` capture (`650×325`, `1.25×` DPI), `QtMultimedia` mic input, `SAPI.SpVoice` TTS (`2` voices), tiny `196×44` capsule rest/motion waves, and one-time approval flow.
 - **Known Limitations**:
   - **Packaged executable**: `dist\FounderDesktop\FounderDesktop.exe` should be rebuilt with PyInstaller to pick up the latest voice capsule, Gemini schema, and browser-permission commits.
   - **macOS support**: [macos.py](app/adapters/macos.py) and zsh scripts remain **untested until run on native macOS hardware**.

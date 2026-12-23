@@ -86,6 +86,60 @@ class GeminiAssistantClient:
         self._client_factory = client_factory
         self._selected_model: str | None = None
         self._verified_model: str | None = None
+        self._fallback_models: list[str] = []
+        self._last_switch_note: str = ""
+
+    @property
+    def last_switch_note(self) -> str:
+        return self._last_switch_note
+
+    def set_fallback_models(self, model_ids: list[str]) -> None:
+        self._fallback_models = [m.strip() for m in model_ids if m and "gemini" in m.lower()]
+
+    def _call_with_gemini_failover(
+        self,
+        *,
+        api_key: str | None,
+        initial_model: str,
+        fn,
+    ):
+        """Call fn(model_id) with automatic Gemini-to-Gemini failover on 404/429/503/timeout.
+
+        Strictly stays within Google Gemini — never switches to any non-Gemini provider.
+        """
+        candidates: list[str] = [initial_model]
+        for m in self._fallback_models:
+            if m not in candidates and "gemini" in m.lower():
+                candidates.append(m)
+        # Keep failover crisp (max 4 Gemini candidates per call)
+        candidates = candidates[:4]
+        last_exc: GeminiUnavailableError | None = None
+        self._last_switch_note = ""
+
+        for idx, cand in enumerate(candidates):
+            try:
+                result = fn(cand)
+                if idx > 0:
+                    self._selected_model = cand
+                    self._verified_model = cand
+                    self._last_switch_note = f"Auto-switched from {initial_model} to {cand} (Gemini failover)."
+                return result
+            except GeminiUnavailableError as exc:
+                last_exc = exc
+                if exc.category in ("auth", "missing_key", "missing_sdk", "invalid_model"):
+                    # Do not cycle models if the key itself is rejected
+                    raise
+                continue
+            except Exception as exc:
+                classified = _classify_api_error(exc, api_key)
+                last_exc = classified
+                if classified.category in ("auth", "missing_key", "missing_sdk", "invalid_model"):
+                    raise classified from exc
+                continue
+
+        if last_exc is not None:
+            raise last_exc
+        raise GeminiUnavailableError("No accessible Gemini model responded.", category="unavailable")
 
     @property
     def selected_model(self) -> str | None:
@@ -193,6 +247,7 @@ class GeminiAssistantClient:
                 "Verify your Google AI Studio project permissions.",
                 category="no_models",
             )
+        self._fallback_models = [o.model_id for o in options]
         return options
 
     def verify_selected_model(self, api_key: str | None, model_id: str | None = None) -> ProbeSchema:
@@ -262,18 +317,15 @@ class GeminiAssistantClient:
             "Never return javascript:, file:, shell commands, payments, sending, deletion, or security changes."
             f"{mem_block}"
         )
-        try:
+        def _do(mid: str) -> PlannedAction:
             resp = client.models.generate_content(
-                model=target_model,
+                model=mid,
                 contents=[f"USER COMMAND: {command}"],
                 config=self._make_config(GeminiActionSchema, system_instruction=sys_rules, temperature=0.0),
             )
-            raw_text = getattr(resp, "text", None) or ""
-        except GeminiUnavailableError:
-            raise
-        except Exception as exc:
-            raise _classify_api_error(exc, api_key) from exc
-        return parse_planned_action(raw_text)
+            return parse_planned_action(getattr(resp, "text", None) or "")
+
+        return self._call_with_gemini_failover(api_key=api_key, initial_model=target_model, fn=_do)
 
     def plan_next_step(
         self,
@@ -407,15 +459,12 @@ class GeminiAssistantClient:
             "- reply: concise friendly spoken response (1 short sentence under 20 words)\n"
             "- is_desktop_action: true if the user is asking to open a website/app, search, click, type, scroll, highlight, or act on their screen; false if just greeting or asking a general question."
         )
-        try:
+        def _do(mid: str) -> VoiceCommandSchema:
             resp = client.models.generate_content(
-                model=target_model,
+                model=mid,
                 contents=[audio_part, prompt],
                 config=self._make_config(VoiceCommandSchema, temperature=0.2),
             )
-            raw_text = getattr(resp, "text", None) or ""
-            return VoiceCommandSchema.model_validate_json(raw_text)
-        except GeminiUnavailableError:
-            raise
-        except Exception as exc:
-            raise _classify_api_error(exc, api_key) from exc
+            return VoiceCommandSchema.model_validate_json(getattr(resp, "text", None) or "")
+
+        return self._call_with_gemini_failover(api_key=api_key, initial_model=target_model, fn=_do)
