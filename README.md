@@ -141,9 +141,16 @@ flowchart TD
 # Run the offline unit test suite
 .\.venv\Scripts\python.exe -m pytest -v
 
-# Run packaged Windows executable (rebuild with PyInstaller after code changes)
+# Run packaged Windows executable
 .\dist\FounderDesktop\FounderDesktop.exe
+
+# Create Desktop & Start Menu shortcuts (one-click launch, no console window)
+.\scripts\install_shortcut.ps1
 ```
+
+### Desktop App & System Tray
+- **Desktop & Start Menu Shortcut**: Run `.\scripts\install_shortcut.ps1` to place a custom-icon **FounderDesktop** shortcut on your Desktop and in the Start Menu. Double-click it anytime (or press **`Ctrl+Shift+Space`** while running) to pop up the voice capsule cleanly with zero console window.
+- **System Tray Icon**: Right-click the tray icon to show the voice capsule, open **Studio / Settings / Local Memory / Artifacts**, trigger Emergency Stop (`2× Esc`), or **Quit FounderDesktop**.
 
 ### First-Time Setup Inside the App
 1. Click **`⋮` → `Open Studio / API Key`** on the top-center capsule.

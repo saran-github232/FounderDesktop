@@ -9,8 +9,9 @@ from typing import Callable
 
 from PIL import Image
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QIcon, QKeyEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,12 +21,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStackedWidget,
     QStatusBar,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -253,6 +256,7 @@ class MainWindow(QMainWindow):
         self._set_mode("preview")
         self.refresh_windows()
         self._load_sample_preview()
+        self._setup_tray(headless_smoke=headless_smoke)
 
         # Automatically detect and select an accessible Gemini model if a key is already saved
         if not headless_smoke and self.credentials.has_key():
@@ -1541,11 +1545,43 @@ class MainWindow(QMainWindow):
                 f"{self._hotkey_msg}\nInput remains disabled for safety.",
             )
 
+    def _setup_tray(self, *, headless_smoke: bool = False) -> None:
+        self._tray: QSystemTrayIcon | None = None
+        if headless_smoke or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        from pathlib import Path
+        import sys
+
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        icon_path = base / "app" / "assets" / "founderdesktop.ico"
+        icon = QIcon(str(icon_path)) if icon_path.exists() else self.windowIcon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+            self.hud.setWindowIcon(icon)
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(f"{APP_NAME} — Ctrl+Shift+Space to talk")
+        menu = QMenu()
+        menu.addAction("Show Voice Capsule  (Ctrl+Shift+Space)", self._on_activate_hotkey)
+        menu.addAction("Open Studio / Settings / Memory", self._restore_from_hud)
+        menu.addSeparator()
+        menu.addAction("Emergency Stop  (2× Esc)", self._on_emergency_stop)
+        menu.addAction("Quit FounderDesktop", self._quit_app)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._on_activate_hotkey()
+            if reason == QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        tray.show()
+        self._tray = tray
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
         try:
             self._auto_timer.stop()
             self._live_timer.stop()
             self.voice_recorder.cancel()
+            if getattr(self, "_tray", None) is not None:
+                self._tray.hide()
             self.controller.emergency_stop("Window closed.")
             self.adapter.unregister_emergency_hotkey()
             self.overlay.close()
