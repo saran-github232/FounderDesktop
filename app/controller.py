@@ -418,10 +418,6 @@ class RunController:
             ver_status = "uncertain"
             ver_evidence = "Post-action recapture failed; pausing rather than repeating an uncertain action."
         else:
-            if images_are_unchanged(before_crop, after_crop):
-                self.unchanged_frames += 1
-            else:
-                self.unchanged_frames = 0
             ver = self.verifier.verify(
                 action=action,
                 before_crop=before_crop,
@@ -434,6 +430,13 @@ class RunController:
             )
             ver_status = ver.status
             ver_evidence = ver.evidence
+            if ver_status == "passed" and practice_before is not None and practice_after is not None:
+                # Deterministic state transition confirmed even if pixel delta is subtle (e.g., focus border)
+                self.unchanged_frames = 0
+            elif images_are_unchanged(before_crop, after_crop):
+                self.unchanged_frames += 1
+            else:
+                self.unchanged_frames = 0
 
         step_idx = len(run.steps) + 1
         before_rel = self.artifacts.save_step_image(run, step_idx, "before", before_crop)

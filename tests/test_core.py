@@ -227,6 +227,12 @@ def test_blank_and_unchanged_detection():
     assert images_are_unchanged(sample, sample.copy()) is True
     assert images_are_unchanged(sample, _make_sample_img(accent=(10, 200, 10))) is False
 
+    # Localized text change (e.g., short greeting typed into a larger window) must count as changed
+    large_a = Image.new("RGB", (650, 325), (245, 245, 248))
+    large_b = large_a.copy()
+    ImageDraw.Draw(large_b).rectangle([50, 120, 130, 134], fill=(20, 20, 24))
+    assert images_are_unchanged(large_a, large_b) is False
+
 
 # 3. Safety policy & limits tests (rules 20, 21, 24)
 def test_policy_blocks_sensitive_actions_and_apps():

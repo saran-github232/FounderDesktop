@@ -7,7 +7,7 @@ import io
 import re
 from typing import Iterable
 
-from PIL import Image, ImageDraw, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from app.models import CropRect, PlannedAction
 
@@ -109,17 +109,39 @@ def is_blank_or_uniform_image(image: Image.Image, stddev_threshold: float = 1.5)
     return max_std < stddev_threshold
 
 
-def images_are_unchanged(img_a: Image.Image, img_b: Image.Image, mean_diff_threshold: float = 1.0) -> bool:
-    """Return True if two frames are visually identical within a tiny tolerance."""
+def images_are_unchanged(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    mean_diff_threshold: float = 0.15,
+    pixel_diff_threshold: int = 10,
+    changed_ratio_threshold: float = 0.0005,
+) -> bool:
+    """Return True if two frames are visually identical within a tight tolerance.
+
+    Uses full-resolution channel differences so localized text entry or focus borders
+    inside a larger window are reliably detected as changes.
+    """
     if img_a.size != img_b.size:
         return False
-    a = img_a.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
-    b = img_b.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
-    bytes_a = a.tobytes()
-    bytes_b = b.tobytes()
-    total_diff = sum(abs(x - y) for x, y in zip(bytes_a, bytes_b))
-    mean_diff = total_diff / max(1, len(bytes_a))
-    return mean_diff <= mean_diff_threshold
+    a = img_a.convert("RGB")
+    b = img_b.convert("RGB")
+    diff = ImageChops.difference(a, b)
+    stat = ImageStat.Stat(diff)
+    mean_diff = sum(stat.mean) / max(1, len(stat.mean))
+    if mean_diff > mean_diff_threshold:
+        return False
+    max_diff = max(ext[1] for ext in stat.extrema) if stat.extrema else 0
+    if max_diff <= pixel_diff_threshold:
+        return True
+    raw = diff.tobytes()
+    total_px = max(1, a.width * a.height)
+    changed_px = 0
+    for i in range(0, len(raw), 3):
+        if raw[i] > pixel_diff_threshold or raw[i + 1] > pixel_diff_threshold or raw[i + 2] > pixel_diff_threshold:
+            changed_px += 1
+            if (changed_px / total_px) >= changed_ratio_threshold:
+                return False
+    return True
 
 
 def image_to_png_bytes(image: Image.Image) -> bytes:
