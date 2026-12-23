@@ -896,7 +896,7 @@ def test_panel_toggle_and_security_pause_guard():
     # Disable TTS during unit test
     win.voice_speaker.enabled = False
 
-    # Ctrl+Shift+Space toggles panel ON then OFF
+    # Ctrl+Tab toggles panel ON then OFF
     win.hud.hide()
     assert not win.hud.isVisible()
     win._on_activate_hotkey()
@@ -942,6 +942,25 @@ def test_same_window_explorer_and_browser_tab_routing():
     assert u1 is not None and u1.action == "open_url" and u1.new_window is None
     u2 = try_local_fast_route("open youtube in a new window")
     assert u2 is not None and u2.action == "open_url" and u2.new_window is True
+
+
+def test_preferred_gemini_model_persistence_and_runtime_file_error(tmp_path: Path):
+    from app.gemini_client import _classify_api_error
+    from app.memory import LocalMemoryStore
+
+    mem_path = tmp_path / "memory.json"
+    mem = LocalMemoryStore(path=mem_path)
+    mem.set_preferred_gemini_model("gemini-3.5-flash-lite", fallback_models=["gemini-3.5-flash-lite", "gemini-4-helium"])
+    mem.set_preferred_gemini_model("gpt-4o")  # Non-Gemini rejected
+    assert mem.data.preferred_gemini_model == "gemini-3.5-flash-lite"
+
+    mem2 = LocalMemoryStore(path=mem_path)
+    assert mem2.data.preferred_gemini_model == "gemini-3.5-flash-lite"
+    assert mem2.data.cached_gemini_models == ["gemini-3.5-flash-lite", "gemini-4-helium"]
+
+    err = _classify_api_error(FileNotFoundError(2, "No such file or directory"), None)
+    assert err.category == "runtime_file"
+    assert "TLS/runtime file" in str(err)
 
 
 

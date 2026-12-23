@@ -82,6 +82,8 @@ class VoiceRecorder(QObject):
 
         self._audio_source: QAudioSource | None = None
         self._io_device: QIODevice | None = None
+        self._cached_device = None
+        self._cached_format = None
         self._buffer = bytearray()
         self._pre_roll = bytearray()  # ~250ms ring buffer so first syllable isn't clipped
         self._recording = False
@@ -122,18 +124,23 @@ class VoiceRecorder(QObject):
         if QAudioSource is None or QAudioFormat is None or QMediaDevices is None:
             self.error_occurred.emit("QtMultimedia microphone backend unavailable.")
             return False
-        device = QMediaDevices.defaultAudioInput()
-        if device.isNull():
-            self.error_occurred.emit("No microphone detected.")
-            return False
-
-        fmt = QAudioFormat()
-        fmt.setSampleRate(self.sample_rate)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if not device.isFormatSupported(fmt):
-            fmt = device.preferredFormat()
-            self.sample_rate = fmt.sampleRate()
+        if self._cached_device is None or self._cached_device.isNull() or self._cached_format is None:
+            device = QMediaDevices.defaultAudioInput()
+            if device.isNull():
+                self.error_occurred.emit("No microphone detected.")
+                return False
+            fmt = QAudioFormat()
+            fmt.setSampleRate(self.sample_rate)
+            fmt.setChannelCount(1)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not device.isFormatSupported(fmt):
+                fmt = device.preferredFormat()
+                self.sample_rate = fmt.sampleRate()
+            self._cached_device = device
+            self._cached_format = fmt
+        else:
+            device = self._cached_device
+            fmt = self._cached_format
 
         try:
             self._reset_utterance_state()
@@ -141,6 +148,9 @@ class VoiceRecorder(QObject):
             self._audio_source = QAudioSource(device, fmt, self)
             self._io_device = self._audio_source.start()
             if self._io_device is None:
+                # Reset cached device in case default mic changed/disconnected
+                self._cached_device = None
+                self._cached_format = None
                 self.error_occurred.emit("Could not open microphone stream.")
                 return False
             self._recording = True
@@ -148,6 +158,8 @@ class VoiceRecorder(QObject):
             self.recording_started.emit()
             return True
         except Exception as exc:
+            self._cached_device = None
+            self._cached_format = None
             self.error_occurred.emit(f"Microphone error: {exc}")
             self.cancel()
             return False

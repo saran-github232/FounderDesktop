@@ -25,8 +25,10 @@ DEFAULT_RETENTION_DAYS = 7
 MAX_TYPE_TEXT_LENGTH = 200
 MAX_SCROLL_DELTA = 10
 
-# Emergency stop chord (avoiding OS-reserved Ctrl+Shift+Esc Task Manager)
+# Global keyboard shortcuts
 DEFAULT_HOTKEY_LABEL = "Ctrl+Shift+F12"
+PANEL_HOTKEY_LABEL = "Ctrl+Tab"
+MIC_HOTKEY_LABEL = "Ctrl+Shift"
 
 # Gemini destination disclosure (shown in consent UI)
 GEMINI_API_DESTINATION = "Google Gen AI API (generativelanguage.googleapis.com)"

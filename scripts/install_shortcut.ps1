@@ -1,4 +1,4 @@
-# Creates Desktop, Start Menu (with global Ctrl+Shift+Space launch hotkey), and optional Startup shortcuts.
+# Creates Desktop, Start Menu, and optional Startup (--background tray) shortcuts for instant Ctrl+Tab / Ctrl+Shift.
 param(
     [switch]$EnableStartup,
     [switch]$DisableStartup
@@ -26,11 +26,9 @@ foreach ($lnkPath in @($desktopLnk, $startMenuLnk)) {
     if (Test-Path $icon) {
         $sc.IconLocation = $icon
     }
-    $sc.Description = "FounderDesktop - Gemini-only voice and desktop assistant (Ctrl+Shift+Space)"
-    # Bind Windows-level launch hotkey on Start Menu shortcut so Ctrl+Shift+Space can start the app!
-    if ($lnkPath -eq $startMenuLnk) {
-        $sc.Hotkey = "Ctrl+Shift+Space"
-    }
+    $sc.Description = "FounderDesktop - Gemini-only voice and desktop assistant (Ctrl+Tab / Ctrl+Shift)"
+    # Clear any stale Explorer launch hotkey (Windows .lnk does not support Ctrl+Tab; background tray handles it instantly)
+    $sc.Hotkey = ""
     $sc.Save()
     Write-Host "Shortcut created: $lnkPath"
 }
@@ -43,7 +41,7 @@ if ($EnableStartup) {
     if (Test-Path $icon) {
         $sc.IconLocation = $icon
     }
-    $sc.Description = "FounderDesktop background tray listener (Ctrl+Shift+Space)"
+    $sc.Description = "FounderDesktop background tray listener (Ctrl+Tab / Ctrl+Shift)"
     $sc.Save()
     Write-Host "Startup background shortcut enabled: $startupLnk"
 }

@@ -384,7 +384,7 @@ class FloatingCommandHUD(QWidget):
         )
         menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
         menu.addAction("Analyze Active Screen", self.analyze_screen_requested.emit)
-        menu.addAction("Type Command  (Ctrl+Shift+Space: Panel)", lambda: self._on_send_pressed())
+        menu.addAction("Type Command  (Ctrl+Tab: Panel)", lambda: self._on_send_pressed())
         menu.addAction("Toggle Mic  (Ctrl+Shift tap)", self.mic_toggled.emit)
         menu.addAction("Session / Browser Permission...", self.browser_perm_requested.emit)
         menu.addSeparator()

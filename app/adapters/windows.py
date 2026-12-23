@@ -76,6 +76,7 @@ MOD_NOREPEAT = 0x4000
 VK_F12 = 0x7B
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_TAB = 0x09
 MOD_ALT = 0x0001
 
 _SAFE_VK_MAP = {
@@ -719,7 +720,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
     ) -> tuple[bool, str]:
         """Register global hotkeys:
           - Ctrl+Shift+F12 : Emergency Stop
-          - Ctrl+Shift+Space : Toggle capsule ON / OFF
+          - Ctrl+Tab : Toggle capsule ON / OFF
           - Ctrl+Shift (tap & release alone) : Toggle microphone ON / OFF
         """
         self.unregister_emergency_hotkey()
@@ -728,8 +729,23 @@ class WindowsDesktopAdapter(DesktopAdapter):
         stop_evt = threading.Event()
         self._mod_stop_evt = stop_evt
 
+        # Only scan real standard keyboard keys (avoids mouse/IME/reserved false triggers and cuts CPU)
+        _NON_MOD_VKS = (
+            VK_TAB,
+            VK_SPACE,
+            0x08,  # Backspace
+            0x0D,  # Enter
+            VK_ESCAPE,
+            *range(0x21, 0x30),  # PgUp, PgDn, End, Home, Arrows, Select, Print, Ins, Del
+            *range(0x30, 0x3A),  # 0-9
+            *range(0x41, 0x5B),  # A-Z
+            *range(0x60, 0x88),  # Numpad + F1-F24
+            *range(0xBA, 0xC1),  # OEM ; = , - . / `
+            *range(0xDB, 0xDF),  # OEM [ \ ] '
+        )
+
         def _mod_tap_watcher() -> None:
-            """Detect clean Ctrl+Shift chord tap (released with no other key pressed)."""
+            """Detect crisp Ctrl+Shift chord tap (released cleanly with no other key pressed)."""
             user32 = ctypes.windll.user32
             VK_CONTROL = 0x11
             VK_SHIFT = 0x10
@@ -739,40 +755,46 @@ class WindowsDesktopAdapter(DesktopAdapter):
             chord_down = False
             chord_started = 0.0
             other_key_pressed = False
+            last_toggle_at = 0.0
 
             while not stop_evt.is_set():
                 ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
                 shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
-                alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-                win = bool((user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000))
 
-                if ctrl and shift and not alt and not win:
-                    if not chord_down:
+                if ctrl and shift:
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    win = bool((user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000))
+                    if alt or win:
+                        other_key_pressed = True
+                    elif not chord_down:
                         chord_down = True
                         chord_started = time.monotonic()
                         other_key_pressed = False
-                    else:
-                        # Check if any non-modifier key (Space, A-Z, 0-9, F1-F12, etc.) was pressed
-                        if not other_key_pressed:
-                            for vk in range(0x08, 0xDF):
-                                if vk in (VK_SHIFT, VK_CONTROL, VK_MENU, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, VK_LWIN, VK_RWIN):
-                                    continue
-                                if user32.GetAsyncKeyState(vk) & 0x8000:
-                                    other_key_pressed = True
-                                    break
+                    elif not other_key_pressed:
+                        for vk in _NON_MOD_VKS:
+                            if user32.GetAsyncKeyState(vk) & 0x8000:
+                                other_key_pressed = True
+                                break
+                elif chord_down and not ctrl and not shift:
+                    now = time.monotonic()
+                    held = now - chord_started
+                    if not other_key_pressed and 0.015 <= held <= 1.50 and (now - last_toggle_at) >= 0.20:
+                        last_toggle_at = now
+                        try:
+                            if on_mic_toggle is not None:
+                                on_mic_toggle()
+                        except Exception:
+                            pass
+                    chord_down = False
+                    other_key_pressed = False
                 elif chord_down:
-                    # Wait until both Ctrl and Shift are released
-                    if not ctrl and not shift:
-                        held = time.monotonic() - chord_started
-                        if not other_key_pressed and 0.04 <= held <= 0.85:
-                            try:
-                                if on_mic_toggle is not None:
-                                    on_mic_toggle()
-                            except Exception:
-                                pass
-                        chord_down = False
-                        other_key_pressed = False
-                time.sleep(0.025)
+                    # One of Ctrl/Shift released while the other is still briefly held; watch for stray keys
+                    if not other_key_pressed:
+                        for vk in _NON_MOD_VKS:
+                            if user32.GetAsyncKeyState(vk) & 0x8000:
+                                other_key_pressed = True
+                                break
+                time.sleep(0.012)
 
         def _loop() -> None:
             user32 = ctypes.windll.user32
@@ -790,7 +812,10 @@ class WindowsDesktopAdapter(DesktopAdapter):
 
             act_registered = False
             if on_activate is not None:
-                if user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE):
+                if user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_NOREPEAT, VK_TAB):
+                    act_registered = True
+                    self._activate_label = "Ctrl+Tab"
+                elif user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE):
                     act_registered = True
                     self._activate_label = "Ctrl+Shift+Space"
                 elif user32.RegisterHotKey(None, self._activate_hotkey_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE):

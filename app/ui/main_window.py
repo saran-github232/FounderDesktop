@@ -206,7 +206,13 @@ class MainWindow(QMainWindow):
 
         self.adapter: DesktopAdapter = adapter or create_platform_adapter()
         self.credentials = CredentialStore()
+        self._has_key_cached: bool = False if headless_smoke else self.credentials.has_key()
         self.gemini = GeminiAssistantClient()
+        # Hydrate last verified Gemini model immediately (0ms startup readiness; no secrets stored)
+        if self.memory.data.cached_gemini_models:
+            self.gemini.set_fallback_models(self.memory.data.cached_gemini_models)
+        if self.memory.data.preferred_gemini_model:
+            self.gemini.select_model(self.memory.data.preferred_gemini_model)
         self.live_bridge = GeminiLiveBridge()
         self.artifacts = ArtifactStore()
         self.artifacts.cleanup_expired()
@@ -273,8 +279,8 @@ class MainWindow(QMainWindow):
         self._load_sample_preview()
         self._setup_tray(headless_smoke=headless_smoke)
 
-        # Automatically detect and select an accessible Gemini model if a key is already saved
-        if not headless_smoke and self.credentials.has_key():
+        # Automatically verify/pick the best Gemini model if a key is already saved
+        if not headless_smoke and self._has_key_cached:
             QTimer.singleShot(250, self._auto_select_gemini_model)
 
     # ------------------------------------------------------------------ UI Construction
@@ -309,7 +315,7 @@ class MainWindow(QMainWindow):
         )
         self.permissions_tab.input_mode_changed.connect(self._on_input_mode_changed)
         self.permissions_tab.gemini_model_changed.connect(self._on_model_updated)
-        self.permissions_tab.key_saved.connect(self._auto_select_gemini_model)
+        self.permissions_tab.key_saved.connect(self._on_key_saved)
         self.permissions_tab.permissions_changed.connect(self._sync_permissions_from_memory)
         self.permissions_tab.request_hotkey_test.connect(self._test_hotkey)
         self.permissions_tab.request_sample_preview.connect(self._load_sample_preview)
@@ -707,8 +713,15 @@ class MainWindow(QMainWindow):
             self.overlay.clear_annotation()
         self._set_status(f"Operating mode: {mode.upper()}")
 
+    def _on_key_saved(self) -> None:
+        self._has_key_cached = self.credentials.has_key()
+        self.gemini.select_model(None)
+        self._auto_select_gemini_model()
+
     def _on_model_updated(self, model_id: str) -> None:
         self.model_chip.setText(f"Model: {model_id}")
+        if model_id and "gemini" in model_id.lower():
+            self.memory.set_preferred_gemini_model(model_id)
         live_info = self.live_bridge.inspect(model_id)
         self.live_cap_label.setText(
             "Gemini Live API ready (v1beta)" if live_info.supported else "Fast Gemini structured loop"
@@ -751,7 +764,7 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _on_activate_hotkey(self) -> None:
-        """Global Ctrl+Shift+Space toggle: show capsule ON if hidden, hide it OFF if visible."""
+        """Global Ctrl+Tab toggle: show capsule ON if hidden, hide it OFF if visible."""
         if self.hud.isVisible():
             if self._continuous_mic or self.voice_recorder.is_recording:
                 self._continuous_mic = False
@@ -985,7 +998,8 @@ class MainWindow(QMainWindow):
 
         # 2) Needs Gemini reasoning — queue seamlessly if model still connecting
         if not self.gemini.selected_model:
-            if self.credentials.has_key():
+            if self._has_key_cached or self.credentials.has_key():
+                self._has_key_cached = True
                 self._queued_command = clean
                 self.hud.set_state("CONNECTING", "Connecting Gemini to run your command...", "#6366f1", show_drawer=True, active_pulse=True)
                 self._auto_select_gemini_model()
@@ -1069,14 +1083,16 @@ class MainWindow(QMainWindow):
 
     def _on_hud_mic_toggle(self) -> None:
         if self.voice_recorder.is_recording or self._continuous_mic:
-            # User explicitly turned the microphone OFF
+            # User explicitly turned the microphone OFF — instant visual reset first
             self._continuous_mic = False
             self._voice_wav_queue.clear()
-            self.voice_recorder.stop_and_emit()
             self.hud.set_recording(False)
             self.hud.set_state("MIC OFF", "Continuous listening stopped.", "#64748b", show_drawer=False, active_pulse=False)
+            self.voice_recorder.stop_and_emit()
             return
-        if not self.credentials.has_key():
+        if not self._has_key_cached:
+            self._has_key_cached = self.credentials.has_key()
+        if not self._has_key_cached:
             self.hud.set_state(
                 "API KEY NEEDED",
                 "Open menu (⋮) → Open Studio / API Key to save your Gemini key.",
@@ -1084,9 +1100,12 @@ class MainWindow(QMainWindow):
                 show_drawer=True,
             )
             return
+        # Show listening indicator immediately so Ctrl+Shift feels instant
+        self.hud.set_recording(True)
         if self.voice_recorder.start():
             self._continuous_mic = True
-            self.hud.set_recording(True)
+        else:
+            self.hud.set_recording(False)
 
     def _on_hud_send_pressed(self) -> None:
         if self.voice_recorder.is_recording:
@@ -1115,11 +1134,26 @@ class MainWindow(QMainWindow):
 
     def _auto_select_gemini_model(self) -> None:
         key = self.credentials.get_key()
+        self._has_key_cached = bool(key)
         if not key or self.gemini.verified_model:
             return
-        self.hud.set_state("CONNECTING", "Checking your Gemini key...", "#6366f1", active_pulse=True)
+        preferred = (self.gemini.selected_model or self.memory.data.preferred_gemini_model or "").strip()
+        if not preferred:
+            self.hud.set_state("CONNECTING", "Picking the fastest Gemini model...", "#6366f1", active_pulse=True)
 
         def _probe() -> object:
+            # Fast path: verify last known working Gemini model first before probing the whole list
+            if preferred and "gemini" in preferred.lower():
+                try:
+                    self.gemini.verify_selected_model(key, preferred)
+                    try:
+                        opts = self.gemini.list_available_models(key)
+                    except Exception:
+                        opts = []
+                    return (opts, preferred, None)
+                except GeminiUnavailableError as exc:
+                    if exc.category in ("auth", "missing_key", "missing_sdk", "runtime_file"):
+                        raise
             opts = self.gemini.list_available_models(key)
             chosen = None
             last_err = None
@@ -1128,6 +1162,11 @@ class MainWindow(QMainWindow):
                     self.gemini.verify_selected_model(key, opt.model_id)
                     chosen = opt.model_id
                     break
+                except GeminiUnavailableError as exc:
+                    last_err = str(exc)
+                    if exc.category in ("auth", "missing_key", "missing_sdk", "runtime_file"):
+                        raise
+                    continue
                 except Exception as exc:
                     last_err = str(exc)
                     continue
@@ -1141,30 +1180,38 @@ class MainWindow(QMainWindow):
 
     def _on_auto_model_ready(self, result: object) -> None:
         opts, chosen, last_err = result  # type: ignore[misc]
-        self.permissions_tab.model_combo.blockSignals(True)
-        self.permissions_tab.model_combo.clear()
-        for opt in opts:
-            self.permissions_tab.model_combo.addItem(f"{opt.model_id} — {opt.display_name}", opt.model_id)
+        if opts:
+            self.permissions_tab.model_combo.blockSignals(True)
+            self.permissions_tab.model_combo.clear()
+            for opt in opts:
+                self.permissions_tab.model_combo.addItem(f"{opt.model_id} — {opt.display_name}", opt.model_id)
+            if chosen:
+                idx = self.permissions_tab.model_combo.findData(chosen)
+                if idx >= 0:
+                    self.permissions_tab.model_combo.setCurrentIndex(idx)
+            self.permissions_tab.model_combo.blockSignals(False)
         if chosen:
-            idx = self.permissions_tab.model_combo.findData(chosen)
-            if idx >= 0:
-                self.permissions_tab.model_combo.setCurrentIndex(idx)
+            fallback_ids = [o.model_id for o in opts] if opts else self.memory.data.cached_gemini_models
+            self.memory.set_preferred_gemini_model(chosen, fallback_models=fallback_ids)
+            if fallback_ids:
+                self.gemini.set_fallback_models(fallback_ids)
             self._on_model_updated(chosen)
             self.permissions_tab.refresh_all()
-            self.hud.set_state(
-                "READY",
-                f"Connected to {chosen}. Tap the mic or type a command!",
-                "#22c55e",
-                show_drawer=False,
-                active_pulse=False,
-            )
+            if not self._continuous_mic:
+                self.hud.set_state(
+                    "READY",
+                    f"Connected to {chosen}. Tap the mic or press Ctrl+Shift!",
+                    "#22c55e",
+                    show_drawer=False,
+                    active_pulse=False,
+                )
             self._set_status(f"Gemini ready: {chosen}")
             if self._queued_command:
                 queued = self._queued_command
                 self._queued_command = None
-                QTimer.singleShot(150, lambda c=queued: self._on_hud_command(c))
+                QTimer.singleShot(100, lambda c=queued: self._on_hud_command(c))
             if self._voice_wav_queue:
-                QTimer.singleShot(200, self._drain_voice_queue)
+                QTimer.singleShot(120, self._drain_voice_queue)
         else:
             self.hud.set_state(
                 "GEMINI PAUSED",
@@ -1172,7 +1219,6 @@ class MainWindow(QMainWindow):
                 "#ef4444",
                 show_drawer=True,
             )
-        self.permissions_tab.model_combo.blockSignals(False)
 
     def _on_voice_utterance_ready(self, wav_bytes: bytes) -> None:
         """Queue a spoken command while keeping the microphone continuously ON."""
@@ -1245,6 +1291,9 @@ class MainWindow(QMainWindow):
 
     def _on_voice_understood(self, result: object) -> None:
         self._voice_worker_busy = False
+        if self.gemini.last_switch_note and self.gemini.selected_model:
+            self._on_model_updated(self.gemini.selected_model)
+            self._append_history(f"⇄ {self.gemini.last_switch_note}")
         transcript = (getattr(result, "transcript", "") or "").strip()
         english_cmd = (getattr(result, "english_command", "") or "").strip()
         detected_lang = (getattr(result, "language", "en") or "en").strip().lower()
@@ -1781,9 +1830,9 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(icon)
             self.hud.setWindowIcon(icon)
         tray = QSystemTrayIcon(icon, self)
-        tray.setToolTip(f"{APP_NAME} — Ctrl+Shift+Space to talk")
+        tray.setToolTip(f"{APP_NAME} — Ctrl+Tab (panel) · Ctrl+Shift (mic)")
         menu = QMenu()
-        menu.addAction("Show Voice Capsule  (Ctrl+Shift+Space)", self._on_activate_hotkey)
+        menu.addAction("Show Voice Capsule  (Ctrl+Tab)", self._on_activate_hotkey)
         menu.addAction("Open Studio / Settings / Memory", self._restore_from_hud)
         menu.addSeparator()
         menu.addAction("Emergency Stop  (2× Esc)", self._on_emergency_stop)

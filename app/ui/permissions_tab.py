@@ -207,7 +207,7 @@ class PermissionsTab(QWidget):
         sgrid.setHorizontalSpacing(14)
         sgrid.setVerticalSpacing(6)
         shortcuts = [
-            ("Ctrl + Shift + Space", "Toggle Voice Capsule ON / OFF (also launches app from Start Menu)"),
+            ("Ctrl + Tab", "Toggle Voice Capsule ON / OFF instantaneously from any app"),
             ("Ctrl + Shift", "Tap alone to toggle Continuous Microphone ON / OFF"),
             ("Ctrl + Shift + F12", "Emergency Stop (cancels tasks, clears queue, stops mic)"),
             ("Esc × 2", "Quick Emergency Stop (double-tap within 0.65s)"),
@@ -230,7 +230,7 @@ class PermissionsTab(QWidget):
 
         if self._adapter.platform_name() == "Windows":
             self.startup_cb = QCheckBox(
-                "Start FounderDesktop quietly in System Tray when Windows starts (so Ctrl+Shift+Space always works instantly)"
+                "Start FounderDesktop quietly in System Tray when Windows starts (so Ctrl+Tab & Ctrl+Shift always respond instantly)"
             )
             self.startup_cb.setChecked(self._is_startup_enabled())
             self.startup_cb.toggled.connect(self._on_toggle_startup)
@@ -336,9 +336,9 @@ class PermissionsTab(QWidget):
                 ico = Path("app/assets/founderdesktop.ico").resolve()
             if ico.exists():
                 sc.IconLocation = str(ico)
-            sc.Description = "FounderDesktop background tray listener (Ctrl+Shift+Space)"
+            sc.Description = "FounderDesktop background tray listener (Ctrl+Tab / Ctrl+Shift)"
             sc.Save()
-            self.status_message.emit("Enabled Windows Startup (--background tray mode). Ctrl+Shift+Space is always ready!")
+            self.status_message.emit("Enabled Windows Startup (--background tray mode). Ctrl+Tab & Ctrl+Shift are always ready!")
         except Exception as exc:
             self.status_message.emit(f"Could not update Startup shortcut: {exc}")
 
@@ -454,10 +454,13 @@ class PermissionsTab(QWidget):
     def _clear_key(self) -> None:
         self._credentials.clear_key()
         self._gemini.select_model(None)
+        if self._memory is not None:
+            self._memory.set_preferred_gemini_model("", fallback_models=[])
         self.model_combo.clear()
         self._update_key_placeholder()
         self.status_message.emit("Gemini API key cleared from memory and OS vault.")
         self.refresh_all()
+        self.key_saved.emit()
 
     def _list_models(self) -> None:
         key = self._effective_key()

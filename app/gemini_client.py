@@ -71,6 +71,12 @@ def _classify_api_error(exc: Exception, api_key: str | None) -> GeminiUnavailabl
             "AI work is paused (no substitute model will be used).",
             category="network",
         )
+    if isinstance(exc, FileNotFoundError) or "no such file or directory" in low or "errno 2" in low:
+        return GeminiUnavailableError(
+            "Missing local TLS/runtime file while connecting to Gemini (try restarting the rebuilt app). "
+            "AI work is paused; no other provider will be used.",
+            category="runtime_file",
+        )
     return GeminiUnavailableError(
         f"Gemini request failed ({type(exc).__name__}): {raw[:240]}. AI work is paused; no other provider will be used.",
         category="api_error",
@@ -111,8 +117,8 @@ class GeminiAssistantClient:
         for m in self._fallback_models:
             if m not in candidates and "gemini" in m.lower():
                 candidates.append(m)
-        # Keep failover crisp (max 4 Gemini candidates per call)
-        candidates = candidates[:4]
+        # Keep failover crisp (max 6 Gemini candidates per call)
+        candidates = candidates[:6]
         last_exc: GeminiUnavailableError | None = None
         self._last_switch_note = ""
 
@@ -126,14 +132,14 @@ class GeminiAssistantClient:
                 return result
             except GeminiUnavailableError as exc:
                 last_exc = exc
-                if exc.category in ("auth", "missing_key", "missing_sdk", "invalid_model"):
-                    # Do not cycle models if the key itself is rejected
+                if exc.category in ("auth", "missing_key", "missing_sdk", "invalid_model", "runtime_file"):
+                    # Do not cycle models if the key or runtime itself failed
                     raise
                 continue
             except Exception as exc:
                 classified = _classify_api_error(exc, api_key)
                 last_exc = classified
-                if classified.category in ("auth", "missing_key", "missing_sdk", "invalid_model"):
+                if classified.category in ("auth", "missing_key", "missing_sdk", "invalid_model", "runtime_file"):
                     raise classified from exc
                 continue
 
@@ -169,9 +175,12 @@ class GeminiAssistantClient:
                 "google-genai SDK is not installed. Run setup to install dependencies.",
                 category="missing_sdk",
             )
-        if types is not None and hasattr(types, "HttpOptions"):
-            return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000))
-        return genai.Client(api_key=api_key)
+        try:
+            if types is not None and hasattr(types, "HttpOptions"):
+                return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
+            return genai.Client(api_key=api_key)
+        except Exception as exc:
+            raise _classify_api_error(exc, api_key) from exc
 
     def _build_image_part(self, image: Image.Image) -> Any:
         png_bytes = image_to_png_bytes(image)
@@ -434,9 +443,9 @@ class GeminiAssistantClient:
             "Image 1 is BEFORE the action. Image 2 is AFTER the action. "
             "Report whether the expected change visibly occurred."
         )
-        try:
+        def _do(mid: str) -> VerificationResponse:
             resp = client.models.generate_content(
-                model=target_model,
+                model=mid,
                 contents=[
                     self._build_fast_image_part(before_image),
                     self._build_fast_image_part(after_image),
@@ -446,10 +455,8 @@ class GeminiAssistantClient:
             )
             raw_text = getattr(resp, "text", None) or ""
             return VerificationResponse.model_validate_json(raw_text)
-        except GeminiUnavailableError:
-            raise
-        except Exception as exc:
-            raise _classify_api_error(exc, api_key) from exc
+
+        return self._call_with_gemini_failover(api_key=api_key, initial_model=target_model, fn=_do)
 
     def analyze_screen_quick(
         self,

@@ -42,6 +42,8 @@ class MemoryData:
     learned_commands: dict[str, dict[str, object]] = field(default_factory=dict)
     permissions: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_PERMISSIONS))
     preferred_browser: str = "Google Chrome"
+    preferred_gemini_model: str = ""
+    cached_gemini_models: list[str] = field(default_factory=list)
     session_trust_saved: bool = False
     updated_at: float = 0.0
 
@@ -86,6 +88,10 @@ class LocalMemoryStore:
                     },
                     permissions=perms,
                     preferred_browser=str(raw.get("preferred_browser", "Google Chrome"))[:40],
+                    preferred_gemini_model=str(raw.get("preferred_gemini_model", ""))[:80],
+                    cached_gemini_models=[
+                        str(m)[:80] for m in raw.get("cached_gemini_models", []) if isinstance(m, str) and "gemini" in m.lower()
+                    ][:20],
                     session_trust_saved=session_trust,
                     updated_at=float(raw.get("updated_at", 0.0)),
                 )
@@ -220,6 +226,18 @@ class LocalMemoryStore:
         self.data.aliases.clear()
         self.data.recent_commands.clear()
         self.data.learned_commands.clear()
+        self.save()
+
+    def set_preferred_gemini_model(self, model_id: str, fallback_models: list[str] | None = None) -> None:
+        """Persist the last verified Gemini model ID (no secrets) for instant startup."""
+        clean = (model_id or "").strip()[:80]
+        if clean and "gemini" not in clean.lower():
+            return
+        self.data.preferred_gemini_model = clean
+        if fallback_models is not None:
+            self.data.cached_gemini_models = [
+                str(m).strip()[:80] for m in fallback_models if m and "gemini" in str(m).lower()
+            ][:20]
         self.save()
 
     def clear(self) -> None:
