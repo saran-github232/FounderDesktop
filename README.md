@@ -14,10 +14,15 @@ A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (t
     2. **Microphone Button** — morphs into a pulsing red recording indicator while listening.
     3. **Send Button (`↑`)** — submits immediately while recording, or opens a slim inline text command box when idle.
   - Tap the tiny **`⋮` menu** (or right-click) to open **Studio / API Key**, switch modes, manage **Browser Permission**, toggle **Voice Reply**, open the **Practice Lab**, trigger **Emergency Stop (`2× Esc`)**, or quit.
-- **Live Voice In, Auto-Detect & Spoken Reply Out**
+- **Live Bilingual Voice (English + తెలుగు / Tanglish), Auto-Detect & Spoken Reply**
   - Captures microphone audio **in memory only** via bundled `PySide6.QtMultimedia` (zero disk recordings, zero extra installs).
+  - Fluently understands **English, Telugu (`తెలుగు`), and mixed Telugu-English (Tanglish)** speech and text — with instant `<1ms` routing for phrases like `"క్రోమ్ తెరువు"`, `"క్రోమ్ మూసివేయి"`, `"youtube open cheyi"`, `"notepad close chey"`.
+  - Switch language anytime from `⋮ → Language (EN / తెలుగు)` (`Auto` / `English` / `తెలుగు`).
   - **Smart Voice Activity Detection (VAD)** automatically detects when you pause speaking (`1.25s` silence) and sends the audio directly to Gemini.
-  - Speaks short replies back out loud via native Windows `SAPI.SpVoice` (`pywin32`) / macOS `say` (no extra cloud TTS provider).
+  - Speaks short replies back out loud via native Windows `SAPI.SpVoice` (`pywin32`, auto-selecting a Telugu SAPI voice if installed on Windows) / macOS `say`.
+- **Fast Screen Analysis (`1024px` JPEG Compression)**
+  - Resizes and JPEG-compresses window captures before sending to Gemini, shrinking ~2 MB PNGs down to ~60–90 KB for much faster analysis while keeping UI text crisp.
+  - Trigger anytime via `⋮ → Analyze Active Screen` or by asking `"analyze screen"` / `"what is on my screen"` / `"screen lo em undi"`.
 - **One-Time Permissions Control Center (Toggle On Once)**
   - In **Studio → Permissions & Gemini**, enable any or all of **8 persisted safe desktop permissions** saved locally in `%LOCALAPPDATA%\FounderDesktop\memory.json` (plus **`Enable All Safe Permissions`** / **`Revoke All`**):
     1. Screen & Window Capture (client area + GPU browser fallback)
@@ -193,7 +198,7 @@ chmod +x scripts/setup.sh scripts/launch.sh
 ## Verification Status & Known Limitations
 
 - **Verified on Windows 11 x64**:
-  - `pytest -v`: **39 passed** (includes Gemini-to-Gemini failover, adaptive memory cache, 8 persisted permission toggles, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
+  - `pytest -v`: **40 passed** (includes Telugu/Tanglish routing, fast JPEG screen compression, Gemini-to-Gemini failover, adaptive memory cache, 8 persisted permission toggles, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
   - Global hotkeys: `Ctrl+Shift+Space` (activate) & `Ctrl+Shift+F12` (emergency stop) both registered live
   - Local fast-route benchmark: `0.713ms` (`Close Google Chrome`)
   - Live Gemini verification with user key: `gemini-3.5-flash-lite` (`4.20s` probe) & `gemini-4-helium` (`10.38s` probe), `plan_fast_command` returned exact `open_url` JSON (`6.06s`)

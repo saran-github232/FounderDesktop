@@ -251,10 +251,15 @@ class ProbeSchema(BaseModel):
 
 
 class VoiceCommandSchema(BaseModel):
-    """Schema for Gemini voice transcription + spoken reply + optional desktop task intent."""
+    """Schema for Gemini voice transcription + spoken reply + language + optional desktop task intent."""
 
-    transcript: str = Field(description="Exact words spoken by the user.")
-    reply: str = Field(description="Short friendly spoken reply (1 sentence, under 20 words).")
+    transcript: str = Field(description="Exact words spoken by the user (in original language: Telugu, English, or mixed).")
+    english_command: str = Field(
+        default="",
+        description="Concise English equivalent of the command for fast local routing (e.g., 'close chrome').",
+    )
+    language: str = Field(default="en", description="Detected language code: 'en', 'te' (Telugu), or 'mixed'.")
+    reply: str = Field(description="Short friendly spoken reply (1 sentence, under 20 words) in the user's language.")
     is_desktop_action: bool = Field(
         description="True if the user wants an action performed on a window/screen, False if just chatting/asking."
     )

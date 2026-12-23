@@ -180,6 +180,8 @@ class FloatingCommandHUD(QWidget):
     mode_requested = Signal(str)
     practice_requested = Signal()
     browser_perm_requested = Signal()
+    analyze_screen_requested = Signal()
+    language_changed = Signal(str)
     tts_toggled = Signal(bool)
     quit_requested = Signal()
 
@@ -194,6 +196,7 @@ class FloatingCommandHUD(QWidget):
         self._drag_offset = None
         self._tts_enabled = True
         self._recording = False
+        self._language_pref = "auto"  # auto | en | te
         self.setMinimumWidth(208)
 
         root = QVBoxLayout(self)
@@ -369,8 +372,16 @@ class FloatingCommandHUD(QWidget):
             "QMenu::item:selected { background: #6366f1; color: #ffffff; }"
         )
         menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
+        menu.addAction("Analyze Active Screen", self.analyze_screen_requested.emit)
         menu.addAction("Type Command  (Ctrl+Shift+Space)", lambda: self._on_send_pressed())
         menu.addAction("Session / Browser Permission...", self.browser_perm_requested.emit)
+        menu.addSeparator()
+        lang_menu = menu.addMenu("Language (EN / తెలుగు)")
+        for code, lbl in (("auto", "Auto (English + తెలుగు)"), ("en", "English"), ("te", "తెలుగు (Telugu)")):
+            la = lang_menu.addAction(lbl)
+            la.setCheckable(True)
+            la.setChecked(self._language_pref == code)
+            la.triggered.connect(lambda _c=False, c=code: self._set_lang(c))
         menu.addSeparator()
         menu.addAction("Mode: Guide (Overlay)", lambda: self.mode_requested.emit("guide"))
         menu.addAction("Mode: Approve Each", lambda: self.mode_requested.emit("approve"))
@@ -386,6 +397,10 @@ class FloatingCommandHUD(QWidget):
         menu.addAction("Quit", self.quit_requested.emit)
         menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomRight()))
 
+    def _set_lang(self, code: str) -> None:
+        self._language_pref = code
+        self.language_changed.emit(code)
+
     def _toggle_tts(self, checked: bool) -> None:
         self._tts_enabled = checked
         self.tts_toggled.emit(checked)
@@ -394,9 +409,15 @@ class FloatingCommandHUD(QWidget):
         self._recording = active
         self.mic_btn.set_recording(active)
         if active:
+            self.pill.setStyleSheet(
+                "QFrame { background: rgba(15, 18, 28, 248); border: 1.5px solid #22d3ee; border-radius: 22px; }"
+            )
             self.wave.set_visual("#ef4444", "recording")
-            self.set_state("LISTENING", "Speak now — auto-sends when you pause.", "#ef4444", show_drawer=True, active_pulse=True)
+            self.set_state("LISTENING · EN/తె", "Speak in English or Telugu — auto-sends on pause.", "#ef4444", show_drawer=True, active_pulse=True)
         else:
+            self.pill.setStyleSheet(
+                "QFrame { background: rgba(13, 16, 24, 242); border: 1px solid #303a52; border-radius: 22px; }"
+            )
             self.wave.set_level(0.0)
             self.wave.set_visual("#6366f1", "idle")
 

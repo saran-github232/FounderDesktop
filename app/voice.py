@@ -231,10 +231,12 @@ class LocalVoiceSpeaker:
         self._lock = threading.Lock()
         self._speaking = False
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, language: str = "en") -> None:
         clean = (text or "").strip()
         if not self.enabled or not clean:
             return
+
+        has_telugu = any("\u0C00" <= ch <= "\u0C7F" for ch in clean)
 
         def _run() -> None:
             with self._lock:
@@ -247,6 +249,18 @@ class LocalVoiceSpeaker:
                         pythoncom.CoInitialize()
                         try:
                             speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                            if has_telugu or language == "te":
+                                # Use a Telugu SAPI voice if installed; avoid garbled English readout
+                                voices = speaker.GetVoices()
+                                te_voice = None
+                                for i in range(voices.Count):
+                                    desc = voices.Item(i).GetDescription().lower()
+                                    if "telugu" in desc or "te-in" in desc or "hema" in desc:
+                                        te_voice = voices.Item(i)
+                                        break
+                                if te_voice is None:
+                                    return
+                                speaker.Voice = te_voice
                             speaker.Rate = 1
                             speaker.Speak(clean)
                         finally:

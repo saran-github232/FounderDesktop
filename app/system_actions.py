@@ -179,13 +179,58 @@ def is_safe_open_path(path_str: str) -> tuple[bool, Path | None, str]:
     return True, p, ""
 
 
+def normalize_multilingual_command(command: str) -> str:
+    """Normalize common Telugu (తెలుగు) and Tanglish phrases into crisp English routing forms."""
+    text = (command or "").strip()
+    if not text:
+        return text
+    # Direct script / phrase mappings (zero barriers for Telugu speakers!)
+    replacements = [
+        ("క్రోమ్ తెరువు", "open chrome"),
+        ("గూగుల్ క్రోమ్ తెరువు", "open google chrome"),
+        ("క్రోమ్ మూసివేయి", "close chrome"),
+        ("క్రోమ్ మూయి", "close chrome"),
+        ("గూగుల్ క్రోమ్ మూసివేయి", "close google chrome"),
+        ("యూట్యూబ్ తెరువు", "open youtube"),
+        ("గూగుల్ తెరువు", "open google"),
+        ("ఫైల్ ఎక్స్‌ప్లోరర్ తెరువు", "open file explorer"),
+        ("ఫైల్ ఎక్స్ప్లోరర్ తెరువు", "open file explorer"),
+        ("డౌన్‌లోడ్స్ తెరువు", "open downloads"),
+        ("డౌన్లోడ్స్ తెరువు", "open downloads"),
+        ("డాక్యుమెంట్స్ తెరువు", "open documents"),
+        ("డెస్క్‌టాప్ తెరువు", "open desktop"),
+        ("నోట్‌ప్యాడ్ తెరువు", "open notepad"),
+        ("నోట్‌ప్యాడ్ మూసివేయి", "close notepad"),
+        ("కాలిక్యులేటర్ తెరువు", "open calculator"),
+        ("సెట్టింగ్స్ తెరువు", "open settings"),
+        ("తెరువు", "open"),
+        ("ఓపెన్ చేయి", "open"),
+        ("ఓపెన్ చెయ్", "open"),
+        ("మూసివేయి", "close"),
+        ("క్లోజ్ చేయి", "close"),
+        ("క్లోజ్ చెయ్", "close"),
+    ]
+    out = text
+    for src, dst in replacements:
+        if src in out:
+            out = out.replace(src, dst)
+    # Tanglish verb endings: "chrome open cheyi" -> "open chrome", "chrome close cheyi" -> "close chrome"
+    m_tan_open = re.match(r"^(.+?)\s+open\s+(?:chey|cheyi|cheyandi|chay)\b[.!?]*$", out, re.I)
+    if m_tan_open:
+        return f"open {m_tan_open.group(1).strip()}"
+    m_tan_close = re.match(r"^(.+?)\s+close\s+(?:chey|cheyi|cheyandi|chay)\b[.!?]*$", out, re.I)
+    if m_tan_close:
+        return f"close {m_tan_close.group(1).strip()}"
+    return out
+
+
 def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) -> PlannedAction | None:
-    """Parse common everyday commands locally in <1ms without calling Gemini.
+    """Parse common everyday commands (English, Telugu & Tanglish) locally in <1ms without calling Gemini.
 
     Returns a validated PlannedAction for safe open/close/folder/URL commands, or None
     to fall through to Gemini reasoning.
     """
-    raw = (command or "").strip()
+    raw = normalize_multilingual_command(command)
     if not raw:
         return None
     low = re.sub(r"[.!?]+$", "", raw.lower()).strip()

@@ -173,8 +173,11 @@ class MainWindow(QMainWindow):
         self.hud.mode_requested.connect(self._set_mode)
         self.hud.practice_requested.connect(self._show_practice_window)
         self.hud.browser_perm_requested.connect(self._prompt_browser_permission_toggle)
+        self.hud.analyze_screen_requested.connect(lambda: self._run_quick_screen_analysis(""))
+        self.hud.language_changed.connect(self._on_language_changed)
         self.hud.tts_toggled.connect(self._on_tts_toggled)
         self.hud.quit_requested.connect(self._quit_app)
+        self._language_pref: str = "auto"
 
         self.memory = LocalMemoryStore()
         # One-time approval state (persisted locally in memory.json once user grants!)
@@ -813,6 +816,85 @@ class MainWindow(QMainWindow):
         saved = self.memory.add_instruction(body)
         return f"Saved to local memory: {saved[:80]}"
 
+    def _on_language_changed(self, code: str) -> None:
+        self._language_pref = code
+        label = {"auto": "Auto (EN + తెలుగు)", "en": "English", "te": "తెలుగు (Telugu)"}.get(code, code)
+        self._set_status(f"Language set to: {label}")
+        self.hud.set_state("LANGUAGE", f"Active language: {label}", "#22d3ee", show_drawer=True)
+
+    def _is_screen_analysis_command(self, cmd: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(analyze|inspect|summarize|explain|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|"
+                r"read\s+(?:my\s+|the\s+)?screen|describe\s+(?:this\s+|the\s+)?window|"
+                r"screen\s+lo\s+em|స్క్రీన్)\b",
+                cmd,
+                re.I,
+            )
+        )
+
+    def _run_quick_screen_analysis(self, question: str = "") -> None:
+        if not self.gemini.selected_model:
+            self._queued_command = question or "analyze screen"
+            self._auto_select_gemini_model()
+            return
+        self.refresh_windows()
+        # Prefer the foreground window (excluding our own capsule/overlay/studio)
+        target = None
+        fg = self.adapter.get_foreground_handle()
+        for w in self._windows:
+            if w.handle == fg:
+                target = w
+                break
+        if target is None:
+            target = self._selected_window or (self._windows[0] if self._windows else None)
+        if target is None:
+            self.hud.set_state("NO WINDOW", "Open a window to analyze.", "#f59e0b", show_drawer=True)
+            return
+        try:
+            frame = self.adapter.capture_window_client(target.handle)
+        except CaptureError as exc:
+            self.hud.set_state("CAPTURE BLOCKED", str(exc), "#f59e0b", show_drawer=True)
+            return
+
+        key = self.credentials.get_key()
+        model_id = self.gemini.selected_model
+        lang = self._language_pref
+        mem_ctx = self.memory.format_prompt_context()
+        t0 = time.perf_counter()
+        self.hud.set_state("ANALYZING", f"Scanning {target.sanitized_label}...", "#22d3ee", show_drawer=True, active_pulse=True)
+
+        def _work() -> object:
+            return self.gemini.analyze_screen_quick(
+                api_key=key,
+                image=frame.image,
+                question=question,
+                language_pref=lang,
+                memory_context=mem_ctx,
+                model_id=model_id,
+            )
+
+        worker = _TaskWorker(_work)
+        self._analyze_worker = worker
+        worker.finished_ok.connect(
+            lambda summary: self._on_screen_analyzed(str(summary), target.sanitized_label, time.perf_counter() - t0)
+        )
+        worker.failed.connect(self._on_gemini_step_failed)
+        worker.start()
+
+    def _on_screen_analyzed(self, summary: str, label: str, elapsed_s: float) -> None:
+        if self.gemini.last_switch_note and self.gemini.selected_model:
+            self._on_model_updated(self.gemini.selected_model)
+        self._append_history(f"👁 [{label} · {elapsed_s:.1f}s] {summary}")
+        self.hud.set_state(
+            f"SCREEN · {elapsed_s:.1f}s",
+            summary,
+            "#22d3ee",
+            show_drawer=True,
+            active_pulse=False,
+        )
+        self.voice_speaker.speak(summary, language=self._language_pref)
+
     def _on_hud_command(self, cmd: str) -> None:
         clean = (cmd or "").strip()
         if not clean:
@@ -825,6 +907,11 @@ class MainWindow(QMainWindow):
             self._append_history(f"🧠 {mem_reply}")
             self.hud.set_state("SAVED TO MEMORY", mem_reply, "#22c55e", show_drawer=True, active_pulse=False)
             self.voice_speaker.speak(mem_reply)
+            return
+
+        # 0.5) Quick active-window screen analysis (fast 1024px JPEG -> Gemini)
+        if self._is_screen_analysis_command(clean):
+            self._run_quick_screen_analysis(clean)
             return
 
         # 1) Check learned local command cache (<1ms!) first, then rule-based fast router
@@ -846,8 +933,8 @@ class MainWindow(QMainWindow):
                 msg = self._execute_local_action(fast_action, clean)
                 self.memory.learn_command(clean, fast_action.model_dump(exclude_none=True))
                 self.memory_tab.refresh()
-                self.hud.set_state("DONE", msg, "#22c55e", show_drawer=True, active_pulse=False)
-                self.voice_speaker.speak(msg)
+                self.hud.set_state("DONE · <1ms", msg, "#22c55e", show_drawer=True, active_pulse=False)
+                self.voice_speaker.speak(msg, language=self._language_pref)
             except Exception as exc:
                 self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
             return
@@ -1047,8 +1134,12 @@ class MainWindow(QMainWindow):
         model_id = self.gemini.selected_model
         self.hud.set_state("UNDERSTANDING", "Transcribing voice with Gemini...", "#6366f1", show_drawer=True, active_pulse=True)
 
+        lang = self._language_pref
+
         def _transcribe() -> object:
-            return self.gemini.understand_voice_command(api_key=key, wav_bytes=wav_bytes, model_id=model_id)
+            return self.gemini.understand_voice_command(
+                api_key=key, wav_bytes=wav_bytes, language_pref=lang, model_id=model_id
+            )
 
         worker = _TaskWorker(_transcribe)
         self._voice_worker = worker
@@ -1058,6 +1149,8 @@ class MainWindow(QMainWindow):
 
     def _on_voice_understood(self, result: object) -> None:
         transcript = (getattr(result, "transcript", "") or "").strip()
+        english_cmd = (getattr(result, "english_command", "") or "").strip()
+        detected_lang = (getattr(result, "language", "en") or "en").strip().lower()
         reply = (getattr(result, "reply", "") or "").strip()
         is_action = bool(getattr(result, "is_desktop_action", False))
 
@@ -1065,24 +1158,26 @@ class MainWindow(QMainWindow):
             self.hud.set_state("DIDN'T CATCH THAT", "Tap the mic and try speaking again.", "#94a3b8", show_drawer=True)
             return
 
+        routed_cmd = english_cmd if (english_cmd and is_action) else transcript
         self.task_input.setPlainText(transcript)
-        self._append_history(f"🎙 You: {transcript}")
+        tag = "తె" if detected_lang == "te" else ("EN/తె" if detected_lang == "mixed" else "EN")
+        self._append_history(f"🎙 [{tag}] {transcript}")
         if reply:
             self._append_history(f"◈ Gemini: {reply}")
-            self.voice_speaker.speak(reply)
+            self.voice_speaker.speak(reply, language=detected_lang)
 
         if is_action:
             self.hud.set_state(
-                "WORKING",
+                f"WORKING · {tag}",
                 f"“{transcript}”\n{reply}",
                 "#22d3ee",
                 show_drawer=True,
                 active_pulse=True,
             )
-            self._on_hud_command(transcript)
+            self._on_hud_command(routed_cmd)
         else:
             self.hud.set_state(
-                "GEMINI",
+                f"GEMINI · {tag}",
                 f"“{transcript}”\n{reply or 'Done.'}",
                 "#22c55e",
                 show_drawer=True,

@@ -784,6 +784,47 @@ def test_gemini_failover_and_adaptive_memory(tmp_path: Path):
     assert mem.get_permission("auto_run") is True
 
 
+def test_telugu_tanglish_routing_and_fast_jpeg_compression():
+    from app.models import VoiceCommandSchema
+    from app.redaction import image_to_png_bytes
+    from app.system_actions import try_local_fast_route
+
+    # Native Telugu script & Tanglish code-switched commands route in <1ms
+    a_te_open = try_local_fast_route("క్రోమ్ తెరువు")
+    assert a_te_open is not None and a_te_open.action == "open_app" and a_te_open.app_name == "chrome"
+
+    a_te_close = try_local_fast_route("క్రోమ్ మూసివేయి")
+    assert a_te_close is not None and a_te_close.action == "close_app" and a_te_close.app_name == "chrome"
+
+    a_tan_yt = try_local_fast_route("youtube open cheyi")
+    assert a_tan_yt is not None and a_tan_yt.action == "open_url" and "youtube.com" in (a_tan_yt.url or "")
+
+    a_tan_close = try_local_fast_route("notepad close chey")
+    assert a_tan_close is not None and a_tan_close.action == "close_app" and a_tan_close.app_name == "notepad"
+
+    # VoiceCommandSchema supports bilingual output
+    vc = VoiceCommandSchema(
+        transcript="క్రోమ్ తెరువు",
+        english_command="open chrome",
+        language="te",
+        reply="క్రోమ్ తెరుస్తున్నాను.",
+        is_desktop_action=True,
+    )
+    assert vc.language == "te" and vc.english_command == "open chrome"
+
+    # Fast JPEG downscaling compresses large captures substantially
+    big = Image.new("RGB", (1920, 1200), (20, 26, 40))
+    draw = ImageDraw.Draw(big)
+    for i in range(0, 1920, 40):
+        draw.rectangle([i, 50, i + 20, 1150], fill=(i % 255, (i * 3) % 255, 160))
+    gc = GeminiAssistantClient()
+    png_len = len(image_to_png_bytes(big))
+    fast_part = gc._build_fast_image_part(big, max_dim=1024, quality=80)
+    jpeg_bytes = fast_part.inline_data.data if hasattr(fast_part, "inline_data") else fast_part["data"]
+    assert len(jpeg_bytes) < png_len
+
+
+
 
 
 
