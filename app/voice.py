@@ -1,8 +1,12 @@
-"""Live microphone capture with RMS wave levels, Voice Activity Detection (VAD), and native TTS reply.
+"""Live continuous microphone capture with RMS wave levels, speech-gated VAD, and native TTS reply.
 
 Uses PySide6.QtMultimedia (already bundled) for zero-dependency microphone streaming
 and native Windows SAPI.SpVoice (via pywin32) for instant local spoken replies.
 Audio is held strictly in memory (WAV bytes) and never written to disk.
+
+In continuous mode (default when mic is toggled ON), emitting a completed utterance
+automatically resets the buffer and keeps listening for the next command until the user
+explicitly turns the microphone OFF or triggers Emergency Stop.
 """
 
 from __future__ import annotations
@@ -48,12 +52,13 @@ def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 16000, channels: int = 1) 
 
 
 class VoiceRecorder(QObject):
-    """Captures microphone audio in memory, emits live wave amplitude, and auto-stops on silence (VAD)."""
+    """Captures microphone audio in memory, emits live wave amplitude, and streams utterances continuously."""
 
     level_changed = Signal(float)  # normalized [0.0, 1.0] amplitude for live wave bars
     recording_started = Signal()
     speech_detected = Signal()
-    recording_finished = Signal(bytes)  # WAV bytes ready for Gemini
+    utterance_ready = Signal(bytes)  # WAV bytes for one completed command while mic stays ON
+    recording_finished = Signal(bytes)  # WAV bytes when mic explicitly stops (kept for backward compat)
     error_occurred = Signal(str)
 
     def __init__(
@@ -61,26 +66,30 @@ class VoiceRecorder(QObject):
         parent: QObject | None = None,
         *,
         sample_rate: int = 16000,
-        speech_threshold: float = 0.022,
-        silence_seconds: float = 1.25,
-        min_speech_seconds: float = 0.30,
-        max_record_seconds: float = 20.0,
+        speech_threshold: float = 0.018,
+        silence_seconds: float = 1.05,
+        min_speech_seconds: float = 0.25,
+        max_utterance_seconds: float = 15.0,
+        continuous: bool = True,
     ) -> None:
         super().__init__(parent)
         self.sample_rate = sample_rate
         self.speech_threshold = speech_threshold
         self.silence_seconds = silence_seconds
         self.min_speech_seconds = min_speech_seconds
-        self.max_record_seconds = max_record_seconds
+        self.max_utterance_seconds = max_utterance_seconds
+        self.continuous = continuous
 
         self._audio_source: QAudioSource | None = None
         self._io_device: QIODevice | None = None
         self._buffer = bytearray()
+        self._pre_roll = bytearray()  # ~250ms ring buffer so first syllable isn't clipped
         self._recording = False
         self._speech_seen = False
         self._started_at = 0.0
         self._first_speech_at = 0.0
         self._last_voice_at = 0.0
+        self._mute_until = 0.0  # Brief gate while local TTS plays to prevent self-triggering
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(40)
@@ -89,6 +98,14 @@ class VoiceRecorder(QObject):
     @property
     def is_recording(self) -> bool:
         return self._recording
+
+    @property
+    def has_speech_buffered(self) -> bool:
+        return self._speech_seen and len(self._buffer) > 0
+
+    def mute_for(self, seconds: float) -> None:
+        """Briefly ignore microphone RMS while local TTS speaks so the agent won't hear itself."""
+        self._mute_until = max(self._mute_until, time.monotonic() + max(0.0, seconds))
 
     @staticmethod
     def has_microphone() -> bool:
@@ -119,13 +136,8 @@ class VoiceRecorder(QObject):
             self.sample_rate = fmt.sampleRate()
 
         try:
-            self._buffer = bytearray()
-            self._speech_seen = False
-            now = time.monotonic()
-            self._started_at = now
-            self._first_speech_at = 0.0
-            self._last_voice_at = now
-
+            self._reset_utterance_state()
+            self._pre_roll = bytearray()
             self._audio_source = QAudioSource(device, fmt, self)
             self._io_device = self._audio_source.start()
             if self._io_device is None:
@@ -140,6 +152,32 @@ class VoiceRecorder(QObject):
             self.cancel()
             return False
 
+    def _reset_utterance_state(self) -> None:
+        now = time.monotonic()
+        self._buffer = bytearray()
+        self._speech_seen = False
+        self._started_at = now
+        self._first_speech_at = 0.0
+        self._last_voice_at = now
+
+    def _max_preroll_bytes(self) -> int:
+        # ~250ms of 16-bit mono PCM
+        return max(4000, int(self.sample_rate * 2 * 0.25))
+
+    def _flush_utterance(self, *, keep_listening: bool) -> bytes:
+        """Emit the current spoken utterance as WAV bytes. Only emits if speech was actually detected."""
+        had_speech = self._speech_seen and len(self._buffer) > 0
+        raw_pcm = bytes(self._buffer) if had_speech else b""
+        self._reset_utterance_state()
+        if not raw_pcm:
+            return b""
+        wav = pcm16_to_wav_bytes(raw_pcm, sample_rate=self.sample_rate, channels=1)
+        if keep_listening:
+            self.utterance_ready.emit(wav)
+        else:
+            self.recording_finished.emit(wav)
+        return wav
+
     def _read_chunk(self) -> None:
         if not self._recording or self._io_device is None:
             return
@@ -148,38 +186,67 @@ class VoiceRecorder(QObject):
         except Exception:
             return
         data = bytes(raw)
+        now = time.monotonic()
+
+        # While local TTS is playing, drop incoming audio silently so agent never triggers on its own voice
+        if now < self._mute_until:
+            self.level_changed.emit(0.05)
+            return
+
         if data:
-            self._buffer.extend(data)
             rms = compute_pcm16_rms(data)
-            # Boost visual curve so normal speech gives crisp, lively waves
-            visual = min(1.0, rms * 9.5)
+            visual = min(1.0, rms * 10.0)
             self.level_changed.emit(visual)
 
-            now = time.monotonic()
+            if not self._speech_seen:
+                self._pre_roll.extend(data)
+                limit = self._max_preroll_bytes()
+                if len(self._pre_roll) > limit:
+                    del self._pre_roll[: len(self._pre_roll) - limit]
+
             if rms >= self.speech_threshold:
                 if not self._speech_seen:
                     self._speech_seen = True
                     self._first_speech_at = now
+                    # Prepend pre-roll so the first syllable is preserved cleanly
+                    self._buffer = bytearray(self._pre_roll)
+                    self._pre_roll = bytearray()
                     self.speech_detected.emit()
+                self._buffer.extend(data)
                 self._last_voice_at = now
+            elif self._speech_seen:
+                # Keep trailing silence until utterance ends
+                self._buffer.extend(data)
         else:
             self.level_changed.emit(0.0)
 
-        now = time.monotonic()
-        elapsed = now - self._started_at
-        if elapsed >= self.max_record_seconds:
-            self.stop_and_emit()
+        if not self._speech_seen:
             return
-        if (
-            self._speech_seen
-            and (now - self._first_speech_at) >= self.min_speech_seconds
-            and (now - self._last_voice_at) >= self.silence_seconds
-        ):
-            # User finished speaking — auto-submit!
-            self.stop_and_emit()
+
+        # Completed utterance detection (user paused after speaking)
+        speech_elapsed = now - self._first_speech_at
+        if speech_elapsed >= self.max_utterance_seconds:
+            if self.continuous:
+                self._flush_utterance(keep_listening=True)
+            else:
+                self.stop_and_emit()
+            return
+
+        if speech_elapsed >= self.min_speech_seconds and (now - self._last_voice_at) >= self.silence_seconds:
+            if self.continuous:
+                # Continuous mode: emit this command and KEEP listening for the next one!
+                self._flush_utterance(keep_listening=True)
+            else:
+                self.stop_and_emit()
+
+    def flush_now(self) -> bytes:
+        """Manually submit any buffered speech right now while keeping continuous mic ON."""
+        if not self._recording:
+            return b""
+        return self._flush_utterance(keep_listening=True)
 
     def stop_and_emit(self) -> bytes:
-        """Stop capturing and emit in-memory WAV bytes (empty if nothing recorded)."""
+        """Stop microphone explicitly and emit any final spoken utterance (if speech was heard)."""
         if not self._recording:
             return b""
         self._poll_timer.stop()
@@ -187,7 +254,7 @@ class VoiceRecorder(QObject):
         try:
             if self._io_device is not None:
                 tail = bytes(self._io_device.readAll())
-                if tail:
+                if tail and self._speech_seen:
                     self._buffer.extend(tail)
         except Exception:
             pass
@@ -200,18 +267,14 @@ class VoiceRecorder(QObject):
         self._audio_source = None
         self._io_device = None
         self.level_changed.emit(0.0)
-
-        if not self._buffer:
-            return b""
-        wav = pcm16_to_wav_bytes(bytes(self._buffer), sample_rate=self.sample_rate, channels=1)
-        self._buffer = bytearray()
-        self.recording_finished.emit(wav)
-        return wav
+        return self._flush_utterance(keep_listening=False)
 
     def cancel(self) -> None:
         self._poll_timer.stop()
         self._recording = False
         self._buffer = bytearray()
+        self._pre_roll = bytearray()
+        self._speech_seen = False
         try:
             if self._audio_source is not None:
                 self._audio_source.stop()
@@ -250,7 +313,6 @@ class LocalVoiceSpeaker:
                         try:
                             speaker = win32com.client.Dispatch("SAPI.SpVoice")
                             if has_telugu or language == "te":
-                                # Use a Telugu SAPI voice if installed; avoid garbled English readout
                                 voices = speaker.GetVoices()
                                 te_voice = None
                                 for i in range(voices.Count):

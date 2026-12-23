@@ -824,6 +824,70 @@ def test_telugu_tanglish_routing_and_fast_jpeg_compression():
     assert len(jpeg_bytes) < png_len
 
 
+def test_continuous_voice_recorder_and_fifo_queue(tmp_path: Path):
+    import struct
+    from PySide6.QtWidgets import QApplication
+    from app.voice import VoiceRecorder
+    from app.models import VoiceCommandSchema
+    from app.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. Verify VoiceRecorder keeps listening across multiple utterances & skips silence
+    emitted: list[bytes] = []
+    rec = VoiceRecorder(continuous=True, speech_threshold=0.02, silence_seconds=0.05, min_speech_seconds=0.0)
+    rec.utterance_ready.connect(emitted.append)
+    rec._recording = True
+    rec._started_at = 0.0
+
+    # Silence produces zero utterance
+    rec._buffer = bytearray(b"\x00\x00" * 400)
+    rec._speech_seen = False
+    assert rec._flush_utterance(keep_listening=True) == b""
+    assert emitted == []
+
+    # Utterance 1 emitted while _recording stays True
+    loud = struct.pack("<400h", *([12000] * 400))
+    rec._buffer = bytearray(loud)
+    rec._speech_seen = True
+    w1 = rec._flush_utterance(keep_listening=True)
+    assert w1[:4] == b"RIFF" and rec.is_recording is True and rec._speech_seen is False
+
+    # Utterance 2 emitted while _recording stays True
+    rec._buffer = bytearray(loud)
+    rec._speech_seen = True
+    w2 = rec._flush_utterance(keep_listening=True)
+    assert w2[:4] == b"RIFF" and rec.is_recording is True
+    assert len(emitted) == 2
+
+    # 2. Verify MainWindow keeps continuous mic ON across commands & executes FIFO in order
+    win = MainWindow(headless_smoke=True)
+    executed: list[str] = []
+    win._on_hud_command = lambda cmd: executed.append(cmd)  # type: ignore[method-assign]
+    win._continuous_mic = True
+    win.hud.set_recording(True)
+
+    win._on_voice_understood(VoiceCommandSchema(
+        transcript="open chrome", english_command="open chrome", language="en", reply="Opening Chrome.", is_desktop_action=True
+    ))
+    assert win._continuous_mic is True and executed == ["open chrome"]
+    assert win.hud.wave._timer.isActive() is True
+
+    win._on_voice_understood(VoiceCommandSchema(
+        transcript="క్రోమ్ మూసివేయి", english_command="close chrome", language="te", reply="క్రోమ్ మూసివేస్తున్నాను.", is_desktop_action=True
+    ))
+    assert win._continuous_mic is True and executed == ["open chrome", "close chrome"]
+
+    # Explicit voice phrase stops continuous listening and puts wave at rest
+    win._on_voice_understood(VoiceCommandSchema(
+        transcript="stop listening", english_command="stop listening", language="en", reply="Stopped.", is_desktop_action=False
+    ))
+    assert win._continuous_mic is False
+    assert win.hud.wave._timer.isActive() is False
+    win.close()
+
+
+
 
 
 

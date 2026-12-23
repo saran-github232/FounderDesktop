@@ -413,7 +413,7 @@ class FloatingCommandHUD(QWidget):
                 "QFrame { background: rgba(15, 18, 28, 248); border: 1.5px solid #22d3ee; border-radius: 22px; }"
             )
             self.wave.set_visual("#ef4444", "recording")
-            self.set_state("LISTENING · EN/తె", "Speak in English or Telugu — auto-sends on pause.", "#ef4444", show_drawer=True, active_pulse=True)
+            self.set_state("LISTENING · EN/తె", "Continuous mode ON — speak line by line until you turn mic OFF.", "#ef4444", show_drawer=True, active_pulse=True)
         else:
             self.pill.setStyleSheet(
                 "QFrame { background: rgba(13, 16, 24, 242); border: 1px solid #303a52; border-radius: 22px; }"

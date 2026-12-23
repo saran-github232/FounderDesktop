@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import time
@@ -151,14 +152,21 @@ class MainWindow(QMainWindow):
         self.practice_window = PracticeWindow()
         self.overlay = ScreenAnnotationOverlay()
         self.hud = FloatingCommandHUD()
-        self.voice_recorder = VoiceRecorder(self)
+        self.voice_recorder = VoiceRecorder(self, continuous=True)
         self.voice_speaker = LocalVoiceSpeaker()
+        self._continuous_mic: bool = False
+        self._voice_wav_queue: deque[bytes] = deque()
+        self._voice_worker_busy: bool = False
+        self._command_queue: deque[str] = deque()
+        self._command_busy: bool = False
+
         self.voice_recorder.level_changed.connect(self.hud.set_audio_level)
         self.voice_recorder.speech_detected.connect(
             lambda: self.hud.set_state(
-                "LISTENING", "Hearing you... will auto-start when you pause.", "#ef4444", show_drawer=True, active_pulse=True
+                "LISTENING · EN/తె", "Hearing you... will keep listening after this task.", "#ef4444", show_drawer=True, active_pulse=True
             )
         )
+        self.voice_recorder.utterance_ready.connect(self._on_voice_utterance_ready)
         self.voice_recorder.recording_finished.connect(self._on_voice_recorded)
         self.voice_recorder.error_occurred.connect(self._on_voice_error)
 
@@ -1024,9 +1032,13 @@ class MainWindow(QMainWindow):
             self.voice_speaker.speak(msg)
 
     def _on_hud_mic_toggle(self) -> None:
-        if self.voice_recorder.is_recording:
+        if self.voice_recorder.is_recording or self._continuous_mic:
+            # User explicitly turned the microphone OFF
+            self._continuous_mic = False
+            self._voice_wav_queue.clear()
             self.voice_recorder.stop_and_emit()
             self.hud.set_recording(False)
+            self.hud.set_state("MIC OFF", "Continuous listening stopped.", "#64748b", show_drawer=False, active_pulse=False)
             return
         if not self.credentials.has_key():
             self.hud.set_state(
@@ -1037,14 +1049,20 @@ class MainWindow(QMainWindow):
             )
             return
         if self.voice_recorder.start():
+            self._continuous_mic = True
             self.hud.set_recording(True)
 
     def _on_hud_send_pressed(self) -> None:
         if self.voice_recorder.is_recording:
-            self.voice_recorder.stop_and_emit()
-            self.hud.set_recording(False)
+            # Submit buffered speech NOW without turning the continuous mic OFF!
+            if self._continuous_mic:
+                self.voice_recorder.flush_now()
+            else:
+                self.voice_recorder.stop_and_emit()
+                self.hud.set_recording(False)
 
     def _on_voice_error(self, msg: str) -> None:
+        self._continuous_mic = False
         self.hud.set_recording(False)
         self.hud.set_state("MIC ERROR", msg, "#ef4444", show_drawer=True)
         self._set_status(msg)
@@ -1109,6 +1127,8 @@ class MainWindow(QMainWindow):
                 queued = self._queued_command
                 self._queued_command = None
                 QTimer.singleShot(150, lambda c=queued: self._on_hud_command(c))
+            if self._voice_wav_queue:
+                QTimer.singleShot(200, self._drain_voice_queue)
         else:
             self.hud.set_state(
                 "GEMINI PAUSED",
@@ -1118,23 +1138,45 @@ class MainWindow(QMainWindow):
             )
         self.permissions_tab.model_combo.blockSignals(False)
 
-    def _on_voice_recorded(self, wav_bytes: bytes) -> None:
-        self.hud.set_recording(False)
+    def _on_voice_utterance_ready(self, wav_bytes: bytes) -> None:
+        """Queue a spoken command while keeping the microphone continuously ON."""
         if not wav_bytes:
-            self.hud.set_state("IDLE", "No audio captured.", "#64748b", show_drawer=False)
+            return
+        self._voice_wav_queue.append(wav_bytes)
+        self._drain_voice_queue()
+
+    def _on_voice_recorded(self, wav_bytes: bytes) -> None:
+        if not self._continuous_mic:
+            self.hud.set_recording(False)
+        if not wav_bytes:
+            if not self._continuous_mic:
+                self.hud.set_state("IDLE", "No audio captured.", "#64748b", show_drawer=False)
+            return
+        self._voice_wav_queue.append(wav_bytes)
+        self._drain_voice_queue()
+
+    def _drain_voice_queue(self) -> None:
+        if self._voice_worker_busy or not self._voice_wav_queue:
             return
         if not self.gemini.selected_model:
             self.hud.set_state(
-                "CONNECTING", "Selecting an accessible Gemini model first...", "#f59e0b", show_drawer=True
+                "CONNECTING", "Selecting an accessible Gemini model first...", "#f59e0b", show_drawer=True, active_pulse=True
             )
             self._auto_select_gemini_model()
             return
 
+        wav_bytes = self._voice_wav_queue.popleft()
         key = self.credentials.get_key()
         model_id = self.gemini.selected_model
-        self.hud.set_state("UNDERSTANDING", "Transcribing voice with Gemini...", "#6366f1", show_drawer=True, active_pulse=True)
-
         lang = self._language_pref
+        self._voice_worker_busy = True
+        self.hud.set_state(
+            "UNDERSTANDING" if not self._continuous_mic else "LISTENING · PROCESSING",
+            "Understanding command (mic stays ON)...",
+            "#6366f1",
+            show_drawer=True,
+            active_pulse=True,
+        )
 
         def _transcribe() -> object:
             return self.gemini.understand_voice_command(
@@ -1144,45 +1186,91 @@ class MainWindow(QMainWindow):
         worker = _TaskWorker(_transcribe)
         self._voice_worker = worker
         worker.finished_ok.connect(self._on_voice_understood)
-        worker.failed.connect(self._on_gemini_step_failed)
+        worker.failed.connect(self._on_voice_worker_failed)
         worker.start()
 
+    def _on_voice_worker_failed(self, err: str) -> None:
+        self._voice_worker_busy = False
+        self._append_history(f"⚠ Voice error: {err}")
+        if self._continuous_mic and self.voice_recorder.is_recording:
+            self.hud.set_state("LISTENING · RETRY", f"{err[:90]} (mic still ON)", "#f59e0b", show_drawer=True, active_pulse=True)
+            self._drain_voice_queue()
+        else:
+            self._on_gemini_step_failed(err)
+
+    def _speak_with_echo_guard(self, text: str, *, language: str = "en") -> None:
+        if not text or not self.voice_speaker.enabled:
+            return
+        # Briefly mute VAD pickup while local TTS speaks so mic doesn't transcribe its own reply
+        est_seconds = min(5.0, max(1.0, len(text) / 14.0))
+        if self._continuous_mic:
+            self.voice_recorder.mute_for(est_seconds)
+        self.voice_speaker.speak(text, language=language)
+
     def _on_voice_understood(self, result: object) -> None:
+        self._voice_worker_busy = False
         transcript = (getattr(result, "transcript", "") or "").strip()
         english_cmd = (getattr(result, "english_command", "") or "").strip()
         detected_lang = (getattr(result, "language", "en") or "en").strip().lower()
         reply = (getattr(result, "reply", "") or "").strip()
         is_action = bool(getattr(result, "is_desktop_action", False))
 
-        if not transcript:
-            self.hud.set_state("DIDN'T CATCH THAT", "Tap the mic and try speaking again.", "#94a3b8", show_drawer=True)
+        if transcript:
+            routed_cmd = english_cmd if (english_cmd and is_action) else transcript
+            self.task_input.setPlainText(transcript)
+            tag = "తె" if detected_lang == "te" else ("EN/తె" if detected_lang == "mixed" else "EN")
+            self._append_history(f"🎙 [{tag}] {transcript}")
+            if reply:
+                self._append_history(f"◈ Gemini: {reply}")
+                self._speak_with_echo_guard(reply, language=detected_lang)
+
+            # Explicit voice stop phrases turn off continuous listening cleanly
+            low_en = (english_cmd or transcript).lower().strip()
+            if low_en in ("stop listening", "turn off mic", "turn off microphone", "stop mic", "mute mic"):
+                self._continuous_mic = False
+                self._voice_wav_queue.clear()
+                self._command_queue.clear()
+                self.voice_recorder.cancel()
+                self.hud.set_recording(False)
+                self.hud.set_state("MIC OFF", reply or "Stopped listening.", "#64748b", show_drawer=True, active_pulse=False)
+                return
+
+            if is_action:
+                self._command_queue.append(routed_cmd)
+                self.hud.set_state(
+                    f"RUNNING · {tag}" if not self._continuous_mic else f"LISTENING · QUEUED ({len(self._command_queue)})",
+                    f"“{transcript}”\n{reply}",
+                    "#22d3ee",
+                    show_drawer=True,
+                    active_pulse=True,
+                )
+                self._drain_command_queue()
+            else:
+                self.hud.set_state(
+                    f"GEMINI · {tag}" if not self._continuous_mic else f"LISTENING · {tag}",
+                    f"“{transcript}”\n{reply or 'Done.'}",
+                    "#ef4444" if self._continuous_mic else "#22c55e",
+                    show_drawer=True,
+                    active_pulse=self._continuous_mic,
+                )
+        elif self._continuous_mic and self.voice_recorder.is_recording:
+            self.hud.set_state("LISTENING · EN/తె", "Still listening — speak your next command.", "#ef4444", show_drawer=True, active_pulse=True)
+
+        # Immediately process next queued spoken utterance while keeping mic ON!
+        if self._voice_wav_queue:
+            self._drain_voice_queue()
+
+    def _drain_command_queue(self) -> None:
+        if self._command_busy or not self._command_queue:
             return
-
-        routed_cmd = english_cmd if (english_cmd and is_action) else transcript
-        self.task_input.setPlainText(transcript)
-        tag = "తె" if detected_lang == "te" else ("EN/తె" if detected_lang == "mixed" else "EN")
-        self._append_history(f"🎙 [{tag}] {transcript}")
-        if reply:
-            self._append_history(f"◈ Gemini: {reply}")
-            self.voice_speaker.speak(reply, language=detected_lang)
-
-        if is_action:
-            self.hud.set_state(
-                f"WORKING · {tag}",
-                f"“{transcript}”\n{reply}",
-                "#22d3ee",
-                show_drawer=True,
-                active_pulse=True,
-            )
-            self._on_hud_command(routed_cmd)
-        else:
-            self.hud.set_state(
-                f"GEMINI · {tag}",
-                f"“{transcript}”\n{reply or 'Done.'}",
-                "#22c55e",
-                show_drawer=True,
-                active_pulse=False,
-            )
+        next_cmd = self._command_queue.popleft()
+        self._command_busy = True
+        try:
+            self._on_hud_command(next_cmd)
+        finally:
+            self._command_busy = False
+            if self._command_queue:
+                QTimer.singleShot(150, self._drain_command_queue)
 
     # ------------------------------------------------------------------ Keyboard 2x Esc
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -1613,6 +1701,9 @@ class MainWindow(QMainWindow):
         self._auto_loop_active = False
         self._auto_timer.stop()
         self._live_timer.stop()
+        self._continuous_mic = False
+        self._voice_wav_queue.clear()
+        self._command_queue.clear()
         self.voice_recorder.cancel()
         self.hud.set_recording(False)
         self.live_btn.setChecked(False)
