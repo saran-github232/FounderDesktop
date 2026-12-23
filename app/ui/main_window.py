@@ -253,6 +253,7 @@ class MainWindow(QMainWindow):
         )
         self.permissions_tab.input_mode_changed.connect(self._on_input_mode_changed)
         self.permissions_tab.gemini_model_changed.connect(self._on_model_updated)
+        self.permissions_tab.key_saved.connect(self._auto_select_gemini_model)
         self.permissions_tab.request_hotkey_test.connect(self._test_hotkey)
         self.permissions_tab.request_sample_preview.connect(self._load_sample_preview)
         self.permissions_tab.status_message.connect(self._set_status)
@@ -729,7 +730,7 @@ class MainWindow(QMainWindow):
             opts = self.gemini.list_available_models(key)
             chosen = None
             last_err = None
-            for opt in opts[:6]:
+            for opt in opts[:10]:
                 try:
                     self.gemini.verify_selected_model(key, opt.model_id)
                     chosen = opt.model_id

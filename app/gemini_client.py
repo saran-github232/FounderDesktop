@@ -114,6 +114,8 @@ class GeminiAssistantClient:
                 "google-genai SDK is not installed. Run setup to install dependencies.",
                 category="missing_sdk",
             )
+        if types is not None and hasattr(types, "HttpOptions"):
+            return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000))
         return genai.Client(api_key=api_key)
 
     def _build_image_part(self, image: Image.Image) -> Any:
@@ -154,7 +156,7 @@ class GeminiAssistantClient:
             import re
 
             mid = o.model_id.lower()
-            if "flash" in mid and "lite" not in mid:
+            if "flash-lite" in mid:
                 tier = 0
             elif "flash" in mid:
                 tier = 1

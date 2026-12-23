@@ -97,6 +97,7 @@ class PermissionsTab(QWidget):
 
     input_mode_changed = Signal(bool)
     gemini_model_changed = Signal(str)
+    key_saved = Signal()
     request_hotkey_test = Signal()
     request_sample_preview = Signal()
     status_message = Signal(str)
@@ -150,7 +151,7 @@ class PermissionsTab(QWidget):
         key_row = QHBoxLayout()
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_input.setPlaceholderText("Enter Gemini API key (never logged or committed)")
+        self._update_key_placeholder()
         key_row.addWidget(self.key_input, 1)
 
         self.memory_only_cb = QCheckBox("Memory only")
@@ -235,10 +236,29 @@ class PermissionsTab(QWidget):
             self.mode_label.setStyleSheet("font-weight: 600; color: #fbbf24;")
         self.input_mode_changed.emit(checked)
 
+    def _update_key_placeholder(self) -> None:
+        if self._credentials.has_key():
+            self.key_input.setPlaceholderText("Key saved in OS vault — paste a new key here to replace")
+        else:
+            self.key_input.setPlaceholderText("Paste Gemini API key (never logged or committed)")
+
+    def _effective_key(self) -> str | None:
+        typed = self.key_input.text().strip()
+        if typed:
+            self._credentials.set_key(typed, memory_only=self.memory_only_cb.isChecked())
+            self.key_input.clear()
+            self._update_key_placeholder()
+            return self._credentials.get_key()
+        return self._credentials.get_key()
+
     def _save_key(self) -> None:
         raw = self.key_input.text().strip()
         if not raw:
-            QMessageBox.information(self, "Gemini API Key", "Enter a Gemini API key before saving.")
+            if self._credentials.has_key():
+                self.status_message.emit("Existing saved Gemini API key kept — checking models...")
+                self.key_saved.emit()
+                return
+            QMessageBox.information(self, "Gemini API Key", "Paste a Gemini API key before saving.")
             return
         try:
             mode = self._credentials.set_key(raw, memory_only=self.memory_only_cb.isChecked())
@@ -246,18 +266,21 @@ class PermissionsTab(QWidget):
             QMessageBox.warning(self, "Invalid Input", str(exc))
             return
         self.key_input.clear()
-        self.status_message.emit(f"Gemini API key saved via {mode}.")
+        self._update_key_placeholder()
+        self.status_message.emit(f"Gemini API key saved via {mode} — connecting...")
         self.refresh_all()
+        self.key_saved.emit()
 
     def _clear_key(self) -> None:
         self._credentials.clear_key()
         self._gemini.select_model(None)
         self.model_combo.clear()
+        self._update_key_placeholder()
         self.status_message.emit("Gemini API key cleared from memory and OS vault.")
         self.refresh_all()
 
     def _list_models(self) -> None:
-        key = self._credentials.get_key()
+        key = self._effective_key()
         try:
             options = self._gemini.list_available_models(key)
         except GeminiUnavailableError as exc:
@@ -287,7 +310,7 @@ class PermissionsTab(QWidget):
             self.refresh_all()
 
     def _verify_model(self) -> None:
-        key = self._credentials.get_key()
+        key = self._effective_key()
         model_id = self.model_combo.currentData() or self._gemini.selected_model
         try:
             probe = self._gemini.verify_selected_model(key, str(model_id) if model_id else None)

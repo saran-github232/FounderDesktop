@@ -39,24 +39,38 @@ class _VoiceWaveIndicator(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+        # Start completely at rest (no motion when mic is off)
 
     def set_visual(self, color_hex: str, mode: str) -> None:
         self._color = QColor(color_hex)
         self._mode = mode
+        if mode in ("recording", "thinking", "speaking"):
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self._level = 0.0
+            self._smooth_level = 0.0
+            self._phase = 0.0
         self.update()
 
     def set_level(self, level: float) -> None:
         self._level = max(0.0, min(1.0, float(level)))
+        if self._mode == "recording":
+            self.update()
 
     def _tick(self) -> None:
-        speed = 0.34 if self._mode in ("recording", "thinking", "speaking") else 0.08
+        if self._mode not in ("recording", "thinking", "speaking"):
+            self._timer.stop()
+            self._smooth_level = 0.0
+            self.update()
+            return
+        speed = 0.36 if self._mode in ("recording", "thinking", "speaking") else 0.0
         self._phase = (self._phase + speed) % (math.pi * 2)
-        # Smooth attack / decay
         if self._level > self._smooth_level:
-            self._smooth_level = self._smooth_level * 0.45 + self._level * 0.55
+            self._smooth_level = self._smooth_level * 0.40 + self._level * 0.60
         else:
-            self._smooth_level = self._smooth_level * 0.80 + self._level * 0.20
+            self._smooth_level = self._smooth_level * 0.78 + self._level * 0.22
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
@@ -71,20 +85,20 @@ class _VoiceWaveIndicator(QWidget):
         max_h = self.height() - 4.0
 
         for i, w in enumerate(weights):
-            wave = (math.sin(self._phase + i * 0.95) + 1.0) / 2.0
             if self._mode == "recording":
-                amp = max(0.18, min(1.0, 0.20 + self._smooth_level * 0.95 * w + wave * 0.22 * w))
+                wave = (math.sin(self._phase + i * 0.95) + 1.0) / 2.0
+                amp = max(0.22, min(1.0, 0.24 + self._smooth_level * 0.90 * w + wave * 0.34 * w))
             elif self._mode in ("thinking", "speaking"):
-                amp = 0.25 + wave * 0.65 * w
-            elif self._mode == "approval":
-                amp = 0.24 + wave * 0.35 * w
+                wave = (math.sin(self._phase + i * 0.95) + 1.0) / 2.0
+                amp = 0.24 + wave * 0.62 * w
             else:
-                amp = 0.16 + wave * 0.20 * w
+                # Mic off / idle: completely still, calm resting dots
+                amp = 0.18
             bh = max(4.0, amp * max_h)
             x = start_x + i * (bar_w + gap)
             y = mid_y - bh / 2.0
             c = QColor(self._color)
-            c.setAlpha(int(180 + amp * 75))
+            c.setAlpha(240 if self._mode in ("recording", "thinking", "speaking") else 135)
             painter.setBrush(c)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(QRectF(x, y, bar_w, bh), 2.0, 2.0)
@@ -381,6 +395,7 @@ class FloatingCommandHUD(QWidget):
             self.set_state("LISTENING", "Speak now — auto-sends when you pause.", "#ef4444", show_drawer=True, active_pulse=True)
         else:
             self.wave.set_level(0.0)
+            self.wave.set_visual("#6366f1", "idle")
 
     def set_audio_level(self, level: float) -> None:
         self.wave.set_level(level)
