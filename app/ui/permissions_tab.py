@@ -197,6 +197,46 @@ class PermissionsTab(QWidget):
         gl.addWidget(self.vault_info_label)
         outer.addWidget(gbox)
 
+        # Premium Keyboard Shortcuts Reference Card + Windows Startup Toggle
+        sbox = QGroupBox("Keyboard Shortcuts & Background Startup")
+        sl = QVBoxLayout(sbox)
+        sl.setSpacing(8)
+        from PySide6.QtWidgets import QGridLayout
+
+        sgrid = QGridLayout()
+        sgrid.setHorizontalSpacing(14)
+        sgrid.setVerticalSpacing(6)
+        shortcuts = [
+            ("Ctrl + Shift + Space", "Toggle Voice Capsule ON / OFF (also launches app from Start Menu)"),
+            ("Ctrl + Shift", "Tap alone to toggle Continuous Microphone ON / OFF"),
+            ("Ctrl + Shift + F12", "Emergency Stop (cancels tasks, clears queue, stops mic)"),
+            ("Esc × 2", "Quick Emergency Stop (double-tap within 0.65s)"),
+            ("↑  (Send Button)", "Submit current speech immediately or open text box"),
+            ("⋮  (Menu Button)", "Studio, Language (EN/తెలుగు), Analyze Screen, Memory, Quit"),
+        ]
+        for row_i, (combo, desc) in enumerate(shortcuts):
+            cap = QLabel(combo)
+            cap.setStyleSheet(
+                "background: #1c2231; color: #a5b4fc; border: 1px solid #313b54; "
+                "border-radius: 6px; padding: 3px 9px; font-family: Consolas, Menlo, monospace; "
+                "font-size: 11px; font-weight: 700;"
+            )
+            dl = QLabel(desc)
+            dl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+            sgrid.addWidget(cap, row_i, 0)
+            sgrid.addWidget(dl, row_i, 1, 1, 2)
+        sgrid.setColumnStretch(1, 1)
+        sl.addLayout(sgrid)
+
+        if self._adapter.platform_name() == "Windows":
+            self.startup_cb = QCheckBox(
+                "Start FounderDesktop quietly in System Tray when Windows starts (so Ctrl+Shift+Space always works instantly)"
+            )
+            self.startup_cb.setChecked(self._is_startup_enabled())
+            self.startup_cb.toggled.connect(self._on_toggle_startup)
+            sl.addWidget(self.startup_cb)
+        outer.addWidget(sbox)
+
         # Persisted One-Time Desktop Permissions Toggle Center
         if self._memory is not None:
             pbox = QGroupBox("One-Time Desktop Permissions (Saved Locally — Toggle On Once)")
@@ -251,6 +291,56 @@ class PermissionsTab(QWidget):
         outer.addWidget(scroll, 1)
 
         self.refresh_all()
+
+    @staticmethod
+    def _startup_shortcut_path():
+        import os
+        from pathlib import Path
+
+        appdata = os.environ.get("APPDATA", "")
+        return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "FounderDesktop.lnk"
+
+    def _is_startup_enabled(self) -> bool:
+        try:
+            return self._startup_shortcut_path().exists()
+        except Exception:
+            return False
+
+    def _on_toggle_startup(self, checked: bool) -> None:
+        try:
+            import sys
+            from pathlib import Path
+
+            lnk = self._startup_shortcut_path()
+            if not checked:
+                if lnk.exists():
+                    lnk.unlink()
+                self.status_message.emit("Removed FounderDesktop from Windows Startup.")
+                return
+            exe = Path(sys.executable) if getattr(sys, "frozen", False) else Path("dist/FounderDesktop/FounderDesktop.exe").resolve()
+            if not exe.exists():
+                self.status_message.emit("Build dist\\FounderDesktop\\FounderDesktop.exe first to enable Startup.")
+                self.startup_cb.blockSignals(True)
+                self.startup_cb.setChecked(False)
+                self.startup_cb.blockSignals(False)
+                return
+            import win32com.client
+
+            wsh = win32com.client.Dispatch("WScript.Shell")
+            sc = wsh.CreateShortcut(str(lnk))
+            sc.TargetPath = str(exe)
+            sc.Arguments = "--background"
+            sc.WorkingDirectory = str(exe.parent)
+            ico = exe.parent / "_internal" / "app" / "assets" / "founderdesktop.ico"
+            if not ico.exists():
+                ico = Path("app/assets/founderdesktop.ico").resolve()
+            if ico.exists():
+                sc.IconLocation = str(ico)
+            sc.Description = "FounderDesktop background tray listener (Ctrl+Shift+Space)"
+            sc.Save()
+            self.status_message.emit("Enabled Windows Startup (--background tray mode). Ctrl+Shift+Space is always ready!")
+        except Exception as exc:
+            self.status_message.emit(f"Could not update Startup shortcut: {exc}")
 
     def _on_perm_toggle(self, key: str, checked: bool) -> None:
         if self._memory is None:

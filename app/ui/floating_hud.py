@@ -15,6 +15,7 @@ from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -200,17 +201,22 @@ class FloatingCommandHUD(QWidget):
         self.setMinimumWidth(208)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(18, 10, 18, 22)
+        root.setSpacing(8)
         root.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        # ---- Ultra-compact Capsule Bar ----
+        # ---- Ultra-compact Premium Capsule Bar ----
         self.pill = QFrame()
-        self.pill.setFixedHeight(44)
-        self.pill.setFixedWidth(196)
+        self.pill.setFixedHeight(46)
+        self.pill.setFixedWidth(202)
         self.pill.setStyleSheet(
-            "QFrame { background: rgba(13, 16, 24, 242); border: 1px solid #303a52; border-radius: 22px; }"
+            "QFrame { background: rgba(12, 15, 24, 246); border: 1px solid #35415e; border-radius: 23px; }"
         )
+        pill_shadow = QGraphicsDropShadowEffect(self.pill)
+        pill_shadow.setBlurRadius(24)
+        pill_shadow.setOffset(0, 6)
+        pill_shadow.setColor(QColor(0, 0, 0, 155))
+        self.pill.setGraphicsEffect(pill_shadow)
         prow = QHBoxLayout(self.pill)
         prow.setContentsMargins(12, 5, 8, 5)
         prow.setSpacing(8)
@@ -276,10 +282,15 @@ class FloatingCommandHUD(QWidget):
 
         # ---- Compact Response / Transcript / Approval Bubble ----
         self.drawer = QFrame()
-        self.drawer.setFixedWidth(320)
+        self.drawer.setFixedWidth(332)
         self.drawer.setStyleSheet(
-            "QFrame { background: rgba(15, 18, 27, 246); border: 1px solid #2c354c; border-radius: 16px; }"
+            "QFrame { background: rgba(14, 17, 27, 248); border: 1px solid #303c58; border-radius: 18px; }"
         )
+        drawer_shadow = QGraphicsDropShadowEffect(self.drawer)
+        drawer_shadow.setBlurRadius(28)
+        drawer_shadow.setOffset(0, 8)
+        drawer_shadow.setColor(QColor(0, 0, 0, 160))
+        self.drawer.setGraphicsEffect(drawer_shadow)
         dlayout = QVBoxLayout(self.drawer)
         dlayout.setContentsMargins(14, 10, 12, 10)
         dlayout.setSpacing(6)

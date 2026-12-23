@@ -159,8 +159,11 @@ flowchart TD
 .\scripts\install_shortcut.ps1
 ```
 
-### Desktop App & System Tray
-- **Desktop & Start Menu Shortcut**: Run `.\scripts\install_shortcut.ps1` to place a custom-icon **FounderDesktop** shortcut on your Desktop and in the Start Menu. Double-click it anytime (or press **`Ctrl+Shift+Space`** while running) to pop up the voice capsule cleanly with zero console window.
+### Desktop App, Auto-Launch Hotkey & System Tray
+- **Desktop & Start Menu Shortcut**: Run `.\scripts\install_shortcut.ps1` to place custom-icon **FounderDesktop** shortcuts on your Desktop and Start Menu. The Start Menu shortcut binds the Windows-level launch hotkey **`Ctrl+Shift+Space`** so pressing it can launch FounderDesktop even when it is closed.
+- **Instant Background Mode (`--background`)**: Toggle **"Start FounderDesktop quietly in System Tray when Windows starts"** in **Studio → Permissions & Gemini** (or run `.\scripts\install_shortcut.ps1 -EnableStartup`) so `Ctrl+Shift+Space` and `Ctrl+Shift` respond instantaneously from any app.
+- **Single-Instance IPC**: Pressing the shortcut or double-clicking the Desktop icon while FounderDesktop is already running wakes the existing instance instead of spawning duplicates.
+- **Shortcuts Reference Card**: Open **Studio → Permissions & Gemini** anytime to see all shortcuts at a glance.
 - **System Tray Icon**: Right-click the tray icon to show the voice capsule, open **Studio / Settings / Local Memory / Artifacts**, trigger Emergency Stop (`2× Esc`), or **Quit FounderDesktop**.
 
 ### First-Time Setup Inside the App
