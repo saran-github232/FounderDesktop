@@ -167,6 +167,30 @@ class _MicButton(QPushButton):
             painter.drawLine(QPoint(int(cx - 3), int(cy + 7)), QPoint(int(cx + 3), int(cy + 7)))
 
 
+class _MenuDotsButton(QPushButton):
+    """Crisp, easy-to-see and easy-to-click 3-dot vertical menu button."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(28, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Options, Studio, Shortcuts & API Key")
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        if self.underMouse():
+            painter.setBrush(QColor("#252d42"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPoint(int(cx), int(cy)), 13, 13)
+        dot_color = QColor("#f8fafc") if self.underMouse() else QColor("#cbd5e1")
+        painter.setBrush(dot_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for dy in (-6.5, 0.0, 6.5):
+            painter.drawEllipse(QRectF(cx - 2.0, cy + dy - 2.0, 4.0, 4.0))
+
+
 class FloatingCommandHUD(QWidget):
     """Tiny always-on-top Skydive voice capsule anchored at the top center of the screen."""
 
@@ -198,7 +222,7 @@ class FloatingCommandHUD(QWidget):
         self._tts_enabled = True
         self._recording = False
         self._language_pref = "auto"  # auto | en | te
-        self.setMinimumWidth(208)
+        self.setMinimumWidth(226)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 10, 18, 22)
@@ -208,7 +232,7 @@ class FloatingCommandHUD(QWidget):
         # ---- Ultra-compact Premium Capsule Bar ----
         self.pill = QFrame()
         self.pill.setFixedHeight(46)
-        self.pill.setFixedWidth(202)
+        self.pill.setFixedWidth(218)
         self.pill.setStyleSheet(
             "QFrame { background: rgba(12, 15, 24, 246); border: 1px solid #35415e; border-radius: 23px; }"
         )
@@ -237,14 +261,7 @@ class FloatingCommandHUD(QWidget):
         self.send_btn.clicked.connect(self._on_send_pressed)
         prow.addWidget(self.send_btn)
 
-        self.menu_btn = QPushButton("⋮")
-        self.menu_btn.setFixedSize(18, 28)
-        self.menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.menu_btn.setToolTip("Options, Studio & API Key")
-        self.menu_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #64748b; border: none; font-size: 15px; font-weight: 700; }"
-            "QPushButton:hover { color: #f8fafc; }"
-        )
+        self.menu_btn = _MenuDotsButton()
         self.menu_btn.clicked.connect(self._open_menu)
         prow.addWidget(self.menu_btn)
 

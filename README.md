@@ -24,15 +24,16 @@ A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (t
   - Resizes and JPEG-compresses window captures before sending to Gemini, shrinking ~2 MB PNGs down to ~60–90 KB for much faster analysis while keeping UI text crisp.
   - Trigger anytime via `⋮ → Analyze Active Screen` or by asking `"analyze screen"` / `"what is on my screen"` / `"screen lo em undi"`.
 - **One-Time Permissions Control Center (Toggle On Once)**
-  - In **Studio → Permissions & Gemini**, enable any or all of **8 persisted safe desktop permissions** saved locally in `%LOCALAPPDATA%\FounderDesktop\memory.json` (plus **`Enable All Safe Permissions`** / **`Revoke All`**):
+  - In **Studio → Permissions & Gemini**, enable any or all of **9 persisted safe desktop permissions** saved locally in `%LOCALAPPDATA%\FounderDesktop\memory.json` (plus **`Enable All Safe Permissions`** / **`Revoke All`**):
     1. Screen & Window Capture (client area + GPU browser fallback)
     2. Mouse & Keyboard Input (clicks, double-click, typing, scrolling, safe nav keys)
-    3. Browser Control (open URLs, Chrome / Edge / Brave / Firefox)
-    4. Launch & Close Ordinary Apps (Chrome, Explorer, Notepad, Calc, Paint, VS Code, Settings)
-    5. File Explorer & Safe Folders (verified non-executable folders/files)
-    6. Microphone & Local Voice Reply (in-memory mic VAD + `SAPI.SpVoice` TTS)
-    7. Auto-Run Without Repeated Consent Popups (skips per-step consent modals after one-time approval)
-    8. Local Memory & Command Learning (instant `<1ms` repeat cache)
+    3. Browser Control (open URLs, tabs, Chrome / Edge / Brave / Firefox)
+    4. **Play Media & Videos** (YouTube search & direct `watch?v=` auto-play in browser — zero Gemini `503` wait!)
+    5. Launch & Close Ordinary Apps (Chrome, Explorer, Notepad, Calc, Paint, VS Code, Settings)
+    6. File Explorer & Safe Folders (verified non-executable folders/files)
+    7. Microphone & Local Voice Reply (in-memory mic VAD + `SAPI.SpVoice` TTS)
+    8. Auto-Run Without Repeated Consent Popups (skips per-step consent modals after one-time approval)
+    9. Local Memory & Command Learning (instant `<1ms` repeat cache)
 - **Global Shortcuts (Works From Any App)**
   - **`Ctrl+Tab`**: Toggle the top-center voice capsule **ON / OFF** instantaneously (falls back to `Ctrl+Shift+Space` / `Ctrl+Alt+Space` only if occupied; hiding the panel also stops continuous listening cleanly).
   - **`Ctrl+Shift`** *(press & release together alone)*: Toggle the **continuous microphone ON / OFF** (optimized zero-idle-scan watcher with 12ms polling, cached mic device/key state, and debounce; ignores combos like `Ctrl+Shift+T` so normal typing never accidentally toggles the mic).
@@ -207,7 +208,7 @@ chmod +x scripts/setup.sh scripts/launch.sh
 ## Verification Status & Known Limitations
 
 - **Verified on Windows 11 x64**:
-  - `pytest -v`: **45 passed** (includes compound YouTube search+play routing, rapid multi-`QThread` lifecycle safety preventing `Qt6Core.dll 0xc0000409`, `Ctrl+Tab` panel toggle, `Ctrl+Shift` mic tap, persisted Gemini preferred model & failover, TLS/runtime error classification, security auto-pause guard, continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, adaptive memory cache, 8 persisted permission toggles, same-window File Explorer & browser tabs, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
+  - `pytest -v`: **46 passed** (includes diverse-tier `503` Gemini failover, `media` playback permission upgrade, direct YouTube `watch?v=` auto-play routing including `"Open Chrome in YouTube and open YouTube in Chrome and play the Rathinam song"`, rapid multi-`QThread` lifecycle safety preventing `Qt6Core.dll 0xc0000409`, `Ctrl+Tab` panel toggle, `Ctrl+Shift` mic tap, persisted Gemini preferred model, TLS/runtime error classification, security auto-pause guard, continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, adaptive memory cache, 9 persisted permission toggles, same-window File Explorer & browser tabs, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
   - Global hotkeys: `Ctrl+Tab` (panel ON/OFF), `Ctrl+Shift` tap (mic ON/OFF), & `Ctrl+Shift+F12` (emergency stop) all registered live
   - Local fast-route benchmark: `0.713ms` (`Close Google Chrome`)
   - Live Gemini verification with user key: `gemini-3.5-flash-lite` (`4.20s` probe) & `gemini-4-helium` (`10.38s` probe), `plan_fast_command` returned exact `open_url` JSON (`6.06s`)

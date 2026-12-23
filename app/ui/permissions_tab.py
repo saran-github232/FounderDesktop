@@ -245,7 +245,8 @@ class PermissionsTab(QWidget):
             perm_defs = [
                 ("capture", "Screen & Window Capture (client area + GPU browser fallback)"),
                 ("input", "Mouse & Keyboard Input (clicks, typing, scroll, safe nav keys)"),
-                ("browser", "Browser Control (open URLs, Chrome / Edge / Brave / Firefox)"),
+                ("browser", "Browser Control (open URLs, tabs, Chrome / Edge / Brave / Firefox)"),
+                ("media", "Play Media & Videos (YouTube search & direct auto-play in browser)"),
                 ("apps", "Launch & Close Ordinary Apps (Chrome, Explorer, Notepad, Calc, VS Code, Settings)"),
                 ("files", "File Explorer & Safe Folders (verified non-executable folders/files)"),
                 ("voice", "Microphone & Local Voice Reply (in-memory mic VAD + SAPI TTS)"),

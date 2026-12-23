@@ -974,8 +974,10 @@ def test_compound_youtube_play_routing_and_qthread_lifecycle():
     assert is_compound_command(prompt) is True
     assert try_local_fast_route(prompt) is None
     assert parse_youtube_search_play(prompt) == ("best song", True)
+    assert parse_youtube_search_play("Open Chrome in YouTube and open YouTube in Chrome and play the Rathinam song") == ("rathinam song", True)
     assert parse_youtube_search_play("open chrome and play trending songs on youtube") == ("trending songs", True)
     assert parse_youtube_search_play("play kesariya on youtube") == ("kesariya", True)
+    assert parse_youtube_search_play("youtube lo kesariya play cheyi") == ("kesariya", True)
     assert parse_youtube_search_play("search lo-fi beats on youtube") == ("lo-fi beats", False)
 
     # Rapid back-to-back _start_worker calls must never destroy a running QThread (Qt6Core 0xc0000409)
@@ -999,6 +1001,39 @@ def test_compound_youtube_play_routing_and_qthread_lifecycle():
     assert sorted(results) == [0, 1, 2, 3, 4, 5]
     assert len(win._live_workers) == 0
     win.close()
+
+
+def test_diverse_gemini_failover_and_media_permission(tmp_path: Path):
+    import json
+    from app.gemini_client import GeminiAssistantClient, _classify_api_error
+    from app.memory import LocalMemoryStore
+
+    # 503 classified cleanly as overloaded
+    err = _classify_api_error(RuntimeError("503 UNAVAILABLE: high demand"), None)
+    assert err.category == "overloaded"
+
+    # Diverse failover jumps from overloaded flash-lite straight to helium (skipping duplicate flash-lite aliases)
+    client = GeminiAssistantClient()
+    client.set_fallback_models([
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-flash-lite-latest",
+        "gemini-4-helium",
+        "gemini-3.8-flash",
+        "gemini-3.5-transcribe",
+    ])
+    order = client._build_diverse_candidates("gemini-3.5-flash-lite", limit=5)
+    assert order[0] == "gemini-3.5-flash-lite"
+    assert "gemini-4-helium" in order[:3]
+    assert "gemini-3.8-flash" in order[:3]
+    assert "gemini-3.5-transcribe" not in order
+
+    # Legacy trusted memory.json without 'media' key upgrades smoothly to media=True
+    mem_path = tmp_path / "memory.json"
+    mem_path.write_text(json.dumps({"session_trust_saved": True, "permissions": {"browser": True, "input": True}}), encoding="utf-8")
+    mem = LocalMemoryStore(path=mem_path)
+    assert mem.get_permission("media") is True
 
 
 

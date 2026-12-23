@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,6 +66,11 @@ def _classify_api_error(exc: Exception, api_key: str | None) -> GeminiUnavailabl
             "in the model picker. AI work is paused (no substitute model will be used).",
             category="quota",
         )
+    if any(k in low for k in ("503", "unavailable", "high demand", "overloaded", "spikes in demand")):
+        return GeminiUnavailableError(
+            "Selected Gemini model is temporarily busy (503 high demand). Trying another Gemini model automatically.",
+            category="overloaded",
+        )
     if any(k in low for k in ("connection", "timeout", "timed out", "network", "dns", "unreachable", "ssl", "getaddrinfo")):
         return GeminiUnavailableError(
             "Network error reaching Google Gen AI API. Check connectivity and retry. "
@@ -94,6 +100,7 @@ class GeminiAssistantClient:
         self._verified_model: str | None = None
         self._fallback_models: list[str] = []
         self._last_switch_note: str = ""
+        self._cooldown_until: dict[str, float] = {}
 
     @property
     def last_switch_note(self) -> str:
@@ -102,6 +109,38 @@ class GeminiAssistantClient:
     def set_fallback_models(self, model_ids: list[str]) -> None:
         self._fallback_models = [m.strip() for m in model_ids if m and "gemini" in m.lower()]
 
+    def _model_family(self, model_id: str) -> str:
+        low = model_id.lower()
+        for fam in ("flash-lite", "flash", "helium", "hydrogen", "neon", "carbon", "argon", "pro"):
+            if fam in low:
+                return fam
+        return low
+
+    def _build_diverse_candidates(self, initial_model: str, limit: int = 8) -> list[str]:
+        """Build a diverse Gemini-only failover order avoiding 4 aliases of the same busy tier."""
+        now = time.monotonic()
+        pool: list[str] = []
+        for m in [initial_model, *self._fallback_models]:
+            if m and "gemini" in m.lower() and "transcribe" not in m.lower() and m not in pool:
+                pool.append(m)
+
+        ready = [m for m in pool if self._cooldown_until.get(m, 0.0) <= now]
+        cooling = [m for m in pool if self._cooldown_until.get(m, 0.0) > now]
+
+        # Pass 1: one representative per model family (jumps from busy flash-lite -> flash -> helium -> etc.)
+        ordered: list[str] = []
+        seen_fams: set[str] = set()
+        for m in ready:
+            fam = self._model_family(m)
+            if fam not in seen_fams:
+                seen_fams.add(fam)
+                ordered.append(m)
+        # Pass 2: remaining healthy models, then cooling ones as last resort
+        for m in ready + cooling:
+            if m not in ordered:
+                ordered.append(m)
+        return ordered[:limit]
+
     def _call_with_gemini_failover(
         self,
         *,
@@ -109,23 +148,19 @@ class GeminiAssistantClient:
         initial_model: str,
         fn,
     ):
-        """Call fn(model_id) with automatic Gemini-to-Gemini failover on 404/429/503/timeout.
+        """Call fn(model_id) with smart diverse-tier Gemini-to-Gemini failover and cooldowns.
 
         Strictly stays within Google Gemini — never switches to any non-Gemini provider.
         """
-        candidates: list[str] = [initial_model]
-        for m in self._fallback_models:
-            if m not in candidates and "gemini" in m.lower():
-                candidates.append(m)
-        # Keep failover crisp (max 6 Gemini candidates per call)
-        candidates = candidates[:6]
+        candidates = self._build_diverse_candidates(initial_model, limit=8)
         last_exc: GeminiUnavailableError | None = None
         self._last_switch_note = ""
 
-        for idx, cand in enumerate(candidates):
+        for cand in candidates:
             try:
                 result = fn(cand)
-                if idx > 0:
+                self._cooldown_until.pop(cand, None)
+                if cand != initial_model:
                     self._selected_model = cand
                     self._verified_model = cand
                     self._last_switch_note = f"Auto-switched from {initial_model} to {cand} (Gemini failover)."
@@ -133,14 +168,15 @@ class GeminiAssistantClient:
             except GeminiUnavailableError as exc:
                 last_exc = exc
                 if exc.category in ("auth", "missing_key", "missing_sdk", "invalid_model", "runtime_file"):
-                    # Do not cycle models if the key or runtime itself failed
                     raise
+                self._cooldown_until[cand] = time.monotonic() + (90.0 if exc.category in ("overloaded", "quota") else 30.0)
                 continue
             except Exception as exc:
                 classified = _classify_api_error(exc, api_key)
                 last_exc = classified
                 if classified.category in ("auth", "missing_key", "missing_sdk", "invalid_model", "runtime_file"):
                     raise classified from exc
+                self._cooldown_until[cand] = time.monotonic() + (90.0 if classified.category in ("overloaded", "quota") else 30.0)
                 continue
 
         if last_exc is not None:
@@ -241,7 +277,7 @@ class GeminiAssistantClient:
             if "gemini" not in short_id.lower():
                 continue
             low = short_id.lower()
-            if any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live", "-image")):
+            if any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live", "-image", "transcribe")):
                 continue
             supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
             if supported:

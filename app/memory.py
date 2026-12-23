@@ -25,6 +25,7 @@ DEFAULT_PERMISSIONS: dict[str, bool] = {
     "capture": True,
     "input": False,
     "browser": False,
+    "media": False,
     "apps": False,
     "files": False,
     "voice": True,
@@ -74,6 +75,9 @@ class LocalMemoryStore:
                 session_trust = bool(raw.get("session_trust_saved", False))
                 if session_trust:
                     perms["auto_run"] = True
+                    # Upgrade existing trusted installs smoothly to include media playback
+                    if "media" not in (raw.get("permissions") or {}):
+                        perms["media"] = True
                 self.data = MemoryData(
                     instructions=[redact_secrets(str(x))[:240] for x in raw.get("instructions", [])][-MAX_INSTRUCTIONS:],
                     aliases={

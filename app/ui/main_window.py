@@ -60,6 +60,7 @@ from app.system_actions import (
     execute_open_url,
     is_compound_command,
     parse_youtube_search_play,
+    resolve_youtube_top_video_url,
     try_local_fast_route,
 )
 from app.ui.artifacts_tab import ArtifactsTab
@@ -1001,7 +1002,7 @@ class MainWindow(QMainWindow):
             self._run_quick_screen_analysis(clean)
             return
 
-        # 0.7) Multi-step compound YouTube search + optional auto-play (never truncate to just Chrome/YouTube!)
+        # 0.7) Multi-step YouTube search + direct auto-play (zero Gemini 503 dependency!)
         yt_intent = parse_youtube_search_play(clean)
         if yt_intent is not None:
             yt_query, wants_play = yt_intent
@@ -1010,28 +1011,73 @@ class MainWindow(QMainWindow):
                 return
             from urllib.parse import quote_plus
 
-            yt_url = f"https://www.youtube.com/results?search_query={quote_plus(yt_query)}"
-            try:
-                msg = execute_open_url(yt_url, new_window=False)
-                self.memory.record_command(clean, f"YouTube search: {yt_query}")
-                self._append_history(f"⚡ YouTube search '{yt_query}' — {msg}")
-            except Exception as exc:
-                self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+            yt_search_url = f"https://www.youtube.com/results?search_query={quote_plus(yt_query)}"
+            if wants_play and not self.memory.get_permission("media"):
+                try:
+                    execute_open_url(yt_search_url, new_window=False)
+                except Exception as exc:
+                    self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+                    return
+                msg = (
+                    f"Opened YouTube search for “{yt_query}”. "
+                    "Enable 'Play Media & Videos' in Studio → Permissions & Gemini to auto-play songs."
+                )
+                self.hud.set_state("MEDIA PERMISSION", msg, "#f59e0b", show_drawer=True, active_pulse=False)
+                self._speak_with_echo_guard("Please enable Play Media permission in Settings to auto-play videos.")
                 return
 
-            if wants_play and self.gemini.selected_model:
+            if wants_play:
                 self.hud.set_state(
-                    "STEP 2/2 · OPENING VIDEO",
-                    f"Searched YouTube for “{yt_query}”. Opening & playing the top video...",
+                    "PLAYING · YOUTUBE",
+                    f"Finding & playing “{yt_query}” on YouTube...",
                     "#22d3ee",
                     show_drawer=True,
                     active_pulse=True,
                 )
-                self._speak_with_echo_guard(f"Searching YouTube for {yt_query} and playing the top video.")
-                QTimer.singleShot(2800, lambda q=yt_query: self._followup_play_youtube_top_result(q))
-            else:
+
+                def _resolve_and_open() -> object:
+                    watch_url = resolve_youtube_top_video_url(yt_query, timeout=6.0)
+                    return watch_url
+
+                def _on_resolved(watch_url: object) -> None:
+                    target_url = str(watch_url) if watch_url else yt_search_url
+                    try:
+                        msg = execute_open_url(target_url, new_window=False)
+                        self.memory.record_command(clean, f"YouTube {'play' if watch_url else 'search'}: {yt_query}")
+                        self._append_history(f"▶ YouTube '{yt_query}' — {msg}")
+                    except Exception as exc:
+                        self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+                        return
+                    if watch_url:
+                        self.hud.set_state("PLAYING", f"Playing “{yt_query}” on YouTube!", "#22c55e", show_drawer=True, active_pulse=False)
+                        self._speak_with_echo_guard(f"Playing {yt_query} on YouTube.")
+                    elif self.gemini.selected_model:
+                        self.hud.set_state(
+                            "STEP 2/2 · OPENING VIDEO",
+                            f"Opened search for “{yt_query}”. Clicking top video...",
+                            "#22d3ee",
+                            show_drawer=True,
+                            active_pulse=True,
+                        )
+                        QTimer.singleShot(2800, lambda q=yt_query: self._followup_play_youtube_top_result(q))
+                    else:
+                        self.hud.set_state("DONE", f"Opened YouTube search for “{yt_query}”.", "#22c55e", show_drawer=True)
+
+                self._start_worker(
+                    _resolve_and_open,
+                    _on_resolved,
+                    lambda err: self.hud.set_state("YOUTUBE ERROR", err[:120], "#ef4444", show_drawer=True),
+                )
+                return
+
+            try:
+                msg = execute_open_url(yt_search_url, new_window=False)
+                self.memory.record_command(clean, f"YouTube search: {yt_query}")
+                self._append_history(f"⚡ YouTube search '{yt_query}' — {msg}")
                 self.hud.set_state("DONE", f"Opened YouTube search for “{yt_query}”.", "#22c55e", show_drawer=True, active_pulse=False)
                 self._speak_with_echo_guard(f"Opened YouTube search for {yt_query}.")
+            except Exception as exc:
+                self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
             return
 
         # 1) Check learned local command cache (<1ms!) for single-step commands only
@@ -1767,8 +1813,18 @@ class MainWindow(QMainWindow):
         self.controller.pause(err)
         self._append_history(f"⚠ AI paused: {err}")
         self._set_status(f"AI paused: {err}")
-        self.hud.set_state("PAUSED", "Gemini unavailable", "#ef4444")
-        QMessageBox.warning(self, "Gemini Error — AI Paused", err)
+        is_busy = any(k in err.lower() for k in ("503", "high demand", "overloaded", "temporarily busy", "unavailable"))
+        label = "GEMINI BUSY · RETRY" if is_busy else "GEMINI PAUSED"
+        color = "#f59e0b" if is_busy else "#ef4444"
+        short_msg = (
+            "Gemini servers are briefly busy (503). Wait a few seconds and try again — no substitute model used."
+            if is_busy
+            else err[:140]
+        )
+        # Non-blocking capsule drawer notice (no jarring modal OK popup interrupting voice workflow!)
+        self.hud.set_state(label, short_msg, color, show_drawer=True, active_pulse=False)
+        if self.isVisible() and self.isActiveWindow() and not is_busy:
+            QMessageBox.warning(self, "Gemini Error — AI Paused", err)
 
     def _set_approval_buttons(self, enabled: bool) -> None:
         self.approve_btn.setEnabled(enabled)
