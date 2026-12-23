@@ -171,9 +171,12 @@ class PlannedAction(BaseModel):
 
 
 class GeminiActionSchema(BaseModel):
-    """JSON schema helper sent to Gemini for structured output."""
+    """JSON schema helper sent to Gemini for structured output.
 
-    model_config = ConfigDict(extra="forbid")
+    NOTE: Do NOT set extra='forbid' here — Gemini's response_schema API rejects
+    JSON Schema 'additionalProperties'. Strict extra-field rejection runs locally
+    inside PlannedAction after parsing Gemini's response.
+    """
 
     action: ActionType
     target: str = Field(description="Short name of the visible UI element to act on or highlight.")
@@ -191,8 +194,6 @@ class GeminiActionSchema(BaseModel):
 class VerificationResponse(BaseModel):
     """Structured result returned by Gemini or deterministic verifier."""
 
-    model_config = ConfigDict(extra="forbid")
-
     status: VerificationStatus
     evidence: str = Field(min_length=1, max_length=400)
     reason: str = Field(min_length=1, max_length=240)
@@ -201,10 +202,18 @@ class VerificationResponse(BaseModel):
 class ProbeSchema(BaseModel):
     """Tiny schema used to verify a selected Gemini model supports image + JSON output."""
 
-    model_config = ConfigDict(extra="forbid")
-
     dominant_color: str = Field(min_length=1, max_length=40)
     has_shape: bool
+
+
+class VoiceCommandSchema(BaseModel):
+    """Schema for Gemini voice transcription + spoken reply + optional desktop task intent."""
+
+    transcript: str = Field(description="Exact words spoken by the user.")
+    reply: str = Field(description="Short friendly spoken reply (1 sentence, under 20 words).")
+    is_desktop_action: bool = Field(
+        description="True if the user wants an action performed on a window/screen, False if just chatting/asking."
+    )
 
 
 def parse_planned_action(raw: str | dict[str, Any]) -> PlannedAction:

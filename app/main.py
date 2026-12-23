@@ -48,8 +48,8 @@ def main(argv: list[str] | None = None) -> int:
         win.hud.show()
         win.hud.raise_()
         win.hud.set_state(
-            "READY · PREVIEW",
-            "Click 'Studio' to add your Gemini API key & pick a target window.",
+            "READY",
+            "Tap the mic to speak, or click ⋮ for Studio & settings.",
             "#6366f1",
             show_drawer=False,
             active_pulse=False,

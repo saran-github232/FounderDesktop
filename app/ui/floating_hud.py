@@ -1,87 +1,172 @@
-"""Sleek top-center Skydive-style Floating Command Pill with animated orb and response drawer."""
+"""Ultra-compact top-center Skydive-style Voice Capsule.
+
+Collapsed capsule (~224x46 px) contains ONLY:
+  1. Live animated 5-bar voice overlay / waveform indicator
+  2. Small microphone toggle (switches to pulsing recording indicator while listening)
+  3. Small send button (submits immediately while recording, or toggles inline text box)
+  4. Subtle 3-dot context menu for Studio / API Key / Window / Mode / Stop / Quit
+"""
 
 from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter, QRadialGradient
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 
-class _ReactiveOrb(QWidget):
-    """Animated glowing status orb that visibly reacts to assistant state."""
+class _VoiceWaveIndicator(QWidget):
+    """Smooth 5-bar animated voice waveform reacting live to microphone amplitude."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(30, 30)
+        self.setFixedSize(46, 26)
         self._color = QColor("#6366f1")
-        self._active = False
+        self._mode = "idle"  # idle | recording | thinking | speaking | done | error | approval
+        self._level = 0.0
+        self._smooth_level = 0.0
         self._phase = 0.0
         self._timer = QTimer(self)
-        self._timer.setInterval(45)
+        self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
-    def set_orb(self, color_hex: str, *, active: bool = False) -> None:
+    def set_visual(self, color_hex: str, mode: str) -> None:
         self._color = QColor(color_hex)
-        self._active = active
+        self._mode = mode
+        self.update()
+
+    def set_level(self, level: float) -> None:
+        self._level = max(0.0, min(1.0, float(level)))
+
+    def _tick(self) -> None:
+        speed = 0.34 if self._mode in ("recording", "thinking", "speaking") else 0.08
+        self._phase = (self._phase + speed) % (math.pi * 2)
+        # Smooth attack / decay
+        if self._level > self._smooth_level:
+            self._smooth_level = self._smooth_level * 0.45 + self._level * 0.55
+        else:
+            self._smooth_level = self._smooth_level * 0.80 + self._level * 0.20
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        weights = (0.55, 0.85, 1.0, 0.85, 0.55)
+        bar_w = 4.0
+        gap = 4.5
+        total_w = len(weights) * bar_w + (len(weights) - 1) * gap
+        start_x = (self.width() - total_w) / 2.0
+        mid_y = self.height() / 2.0
+        max_h = self.height() - 4.0
+
+        for i, w in enumerate(weights):
+            wave = (math.sin(self._phase + i * 0.95) + 1.0) / 2.0
+            if self._mode == "recording":
+                amp = max(0.18, min(1.0, 0.20 + self._smooth_level * 0.95 * w + wave * 0.22 * w))
+            elif self._mode in ("thinking", "speaking"):
+                amp = 0.25 + wave * 0.65 * w
+            elif self._mode == "approval":
+                amp = 0.24 + wave * 0.35 * w
+            else:
+                amp = 0.16 + wave * 0.20 * w
+            bh = max(4.0, amp * max_h)
+            x = start_x + i * (bar_w + gap)
+            y = mid_y - bh / 2.0
+            c = QColor(self._color)
+            c.setAlpha(int(180 + amp * 75))
+            painter.setBrush(c)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(x, y, bar_w, bh), 2.0, 2.0)
+
+
+class _MicButton(QPushButton):
+    """Compact circular mic icon that morphs into a crisp recording symbol when active."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(32, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._recording = False
+        self._pulse = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._tick)
+
+    def set_recording(self, active: bool) -> None:
+        self._recording = active
+        if active:
+            self._timer.start()
+            self.setToolTip("Listening... click to stop & send (auto-sends on pause)")
+        else:
+            self._timer.stop()
+            self._pulse = 0.0
+            self.setToolTip("Click to speak a voice command")
         self.update()
 
     def _tick(self) -> None:
-        speed = 0.24 if self._active else 0.07
-        self._phase = (self._phase + speed) % (math.pi * 2)
+        self._pulse = (self._pulse + 0.3) % (math.pi * 2)
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        pulse = (math.sin(self._phase) + 1.0) / 2.0
-        glow_r = 10.5 + pulse * (4.0 if self._active else 1.8)
 
-        grad = QRadialGradient(cx, cy, glow_r)
-        outer = QColor(self._color)
-        outer.setAlpha(int(110 + pulse * 80))
-        edge = QColor(self._color)
-        edge.setAlpha(0)
-        grad.setColorAt(0.0, outer)
-        grad.setColorAt(1.0, edge)
-        painter.setBrush(grad)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(int(cx - glow_r), int(cy - glow_r), int(glow_r * 2), int(glow_r * 2))
+        if self._recording:
+            p = (math.sin(self._pulse) + 1.0) / 2.0
+            halo = QColor(239, 68, 68, int(55 + p * 75))
+            painter.setBrush(halo)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPoint(int(cx), int(cy)), 15, 15)
 
-        core_r = 5.8 + pulse * (1.2 if self._active else 0.4)
-        painter.setBrush(self._color)
-        painter.drawEllipse(int(cx - core_r), int(cy - core_r), int(core_r * 2), int(core_r * 2))
+            painter.setBrush(QColor("#ef4444"))
+            painter.drawEllipse(QPoint(int(cx), int(cy)), 12, 12)
+            # Crisp white recording stop square
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawRoundedRect(QRectF(cx - 4.0, cy - 4.0, 8.0, 8.0), 2.0, 2.0)
+        else:
+            bg = QColor("#252d42") if self.underMouse() else QColor("#1b2131")
+            painter.setBrush(bg)
+            painter.setPen(QPen(QColor("#334155"), 1.0))
+            painter.drawEllipse(QPoint(int(cx), int(cy)), 14, 14)
 
-        # Subtle white specular highlight
-        hi = QColor(255, 255, 255, 190)
-        painter.setBrush(hi)
-        painter.drawEllipse(int(cx - core_r * 0.45), int(cy - core_r * 0.5), 3, 3)
+            # Minimal vector microphone icon
+            pen = QPen(QColor("#f1f5f9"), 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(cx - 2.8, cy - 6.8, 5.6, 8.2), 2.8, 2.8)
+            painter.drawArc(QRectF(cx - 5.2, cy - 3.5, 10.4, 7.6), 0, -180 * 16)
+            painter.drawLine(QPoint(int(cx), int(cy + 4)), QPoint(int(cx), int(cy + 7)))
+            painter.drawLine(QPoint(int(cx - 3), int(cy + 7)), QPoint(int(cx + 3), int(cy + 7)))
 
 
 class FloatingCommandHUD(QWidget):
-    """Single compact Skydive-style pill anchored at the top-center of the screen.
-
-    Shows a sleek command bar collapsed by default and smoothly reveals a response
-    drawer underneath when Gemini replies or asks for single-action approval.
-    """
+    """Tiny always-on-top Skydive voice capsule anchored at the top center of the screen."""
 
     command_submitted = Signal(str)
+    mic_toggled = Signal()
+    send_clicked = Signal()
     approve_clicked = Signal()
     reject_clicked = Signal()
     pause_clicked = Signal()
     stop_clicked = Signal()
     expand_clicked = Signal()
+    mode_requested = Signal(str)
+    practice_requested = Signal()
+    tts_toggled = Signal(bool)
+    quit_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__(
@@ -92,136 +177,145 @@ class FloatingCommandHUD(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._drag_offset = None
-        self.setFixedWidth(600)
+        self._tts_enabled = True
+        self._recording = False
+        self.setMinimumWidth(208)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
+        root.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        # ---- Top Pill Bar (always sleek & compact) ----
+        # ---- Ultra-compact Capsule Bar ----
         self.pill = QFrame()
-        self.pill.setFixedHeight(56)
+        self.pill.setFixedHeight(44)
+        self.pill.setFixedWidth(196)
         self.pill.setStyleSheet(
-            "QFrame { background: rgba(13, 16, 24, 244); border: 1px solid #303a52; border-radius: 28px; }"
+            "QFrame { background: rgba(13, 16, 24, 242); border: 1px solid #303a52; border-radius: 22px; }"
         )
         prow = QHBoxLayout(self.pill)
-        prow.setContentsMargins(14, 8, 10, 8)
-        prow.setSpacing(10)
+        prow.setContentsMargins(12, 5, 8, 5)
+        prow.setSpacing(8)
 
-        self.orb = _ReactiveOrb()
-        prow.addWidget(self.orb)
+        self.wave = _VoiceWaveIndicator()
+        prow.addWidget(self.wave)
 
-        self.cmd_input = QLineEdit()
-        self.cmd_input.setPlaceholderText("Ask FounderDesktop to act on your screen...")
-        self.cmd_input.setStyleSheet(
-            "QLineEdit { background: transparent; color: #f8fafc; border: none; font-size: 13px; padding: 4px 2px; }"
-            "QLineEdit::placeholder { color: #64748b; }"
-        )
-        self.cmd_input.returnPressed.connect(self._submit)
-        prow.addWidget(self.cmd_input, 1)
+        self.mic_btn = _MicButton()
+        self.mic_btn.set_recording(False)
+        self.mic_btn.clicked.connect(self.mic_toggled.emit)
+        prow.addWidget(self.mic_btn)
 
         self.send_btn = QPushButton("↑")
-        self.send_btn.setFixedSize(34, 34)
-        self.send_btn.setToolTip("Send command to Gemini")
+        self.send_btn.setFixedSize(30, 30)
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.setToolTip("Send voice/command (or type)")
         self.send_btn.setStyleSheet(
-            "QPushButton { background: #6366f1; color: #ffffff; border: none; border-radius: 17px; font-size: 15px; font-weight: 700; }"
+            "QPushButton { background: #6366f1; color: #ffffff; border: none; border-radius: 15px; font-size: 14px; font-weight: 700; }"
             "QPushButton:hover { background: #4f46e5; }"
         )
-        self.send_btn.clicked.connect(self._submit)
+        self.send_btn.clicked.connect(self._on_send_pressed)
         prow.addWidget(self.send_btn)
 
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setFixedHeight(32)
-        self.stop_btn.setToolTip("Emergency stop (also 2× Esc or Ctrl+Shift+F12)")
-        self.stop_btn.setStyleSheet(
-            "QPushButton { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.40);"
-            " border-radius: 16px; padding: 0 12px; font-size: 11px; font-weight: 700; }"
-            "QPushButton:hover { background: #ef4444; color: #ffffff; }"
+        self.menu_btn = QPushButton("⋮")
+        self.menu_btn.setFixedSize(18, 28)
+        self.menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.menu_btn.setToolTip("Options, Studio & API Key")
+        self.menu_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #64748b; border: none; font-size: 15px; font-weight: 700; }"
+            "QPushButton:hover { color: #f8fafc; }"
         )
-        self.stop_btn.clicked.connect(self.stop_clicked.emit)
-        prow.addWidget(self.stop_btn)
+        self.menu_btn.clicked.connect(self._open_menu)
+        prow.addWidget(self.menu_btn)
 
-        self.studio_btn = QPushButton("Studio")
-        self.studio_btn.setFixedHeight(32)
-        self.studio_btn.setToolTip("Open full Studio (API key, Permissions, Artifacts, Practice Lab)")
-        self.studio_btn.setStyleSheet(
-            "QPushButton { background: #1c2231; color: #cbd5e1; border: 1px solid #303a52;"
-            " border-radius: 16px; padding: 0 12px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: #262f45; color: #ffffff; }"
+        root.addWidget(self.pill, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # ---- Tiny Optional Type-Command Row (shown when clicking ↑ while idle) ----
+        self.input_drawer = QFrame()
+        self.input_drawer.setFixedWidth(320)
+        self.input_drawer.setStyleSheet(
+            "QFrame { background: rgba(15, 18, 27, 246); border: 1px solid #303a52; border-radius: 16px; }"
         )
-        self.studio_btn.clicked.connect(self.expand_clicked.emit)
-        prow.addWidget(self.studio_btn)
+        il = QHBoxLayout(self.input_drawer)
+        il.setContentsMargins(12, 6, 8, 6)
+        il.setSpacing(6)
+        self.cmd_input = QLineEdit()
+        self.cmd_input.setPlaceholderText("Type command & press Enter...")
+        self.cmd_input.setStyleSheet(
+            "QLineEdit { background: transparent; color: #f8fafc; border: none; font-size: 12px; }"
+            "QLineEdit::placeholder { color: #64748b; }"
+        )
+        self.cmd_input.returnPressed.connect(self._submit_text)
+        il.addWidget(self.cmd_input, 1)
 
-        root.addWidget(self.pill)
+        close_in = QPushButton("×")
+        close_in.setFixedSize(20, 20)
+        close_in.setStyleSheet("QPushButton { background: transparent; color: #64748b; border: none; font-size: 14px; }")
+        close_in.clicked.connect(self.hide_drawer)
+        il.addWidget(close_in)
+        self.input_drawer.hide()
+        root.addWidget(self.input_drawer, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # ---- Expandable Response Drawer (hidden until needed) ----
+        # ---- Compact Response / Transcript / Approval Bubble ----
         self.drawer = QFrame()
+        self.drawer.setFixedWidth(320)
         self.drawer.setStyleSheet(
-            "QFrame { background: rgba(16, 19, 28, 246); border: 1px solid #2b344a; border-radius: 18px; }"
+            "QFrame { background: rgba(15, 18, 27, 246); border: 1px solid #2c354c; border-radius: 16px; }"
         )
         dlayout = QVBoxLayout(self.drawer)
-        dlayout.setContentsMargins(16, 12, 16, 12)
-        dlayout.setSpacing(8)
+        dlayout.setContentsMargins(14, 10, 12, 10)
+        dlayout.setSpacing(6)
 
         dtop = QHBoxLayout()
-        self.status_label = QLabel("PREVIEW")
+        self.status_label = QLabel("READY")
         self.status_label.setStyleSheet(
-            "color: #fbbf24; font-weight: 700; font-size: 10px; border: none; background: transparent;"
+            "color: #818cf8; font-weight: 700; font-size: 10px; border: none; background: transparent;"
         )
         dtop.addWidget(self.status_label)
         dtop.addStretch(1)
-
         self.dismiss_btn = QPushButton("×")
-        self.dismiss_btn.setFixedSize(22, 22)
-        self.dismiss_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #64748b; border: none; font-size: 15px; font-weight: 600; }"
-            "QPushButton:hover { color: #f8fafc; }"
-        )
+        self.dismiss_btn.setFixedSize(18, 18)
+        self.dismiss_btn.setStyleSheet("QPushButton { background: transparent; color: #64748b; border: none; font-size: 13px; }")
         self.dismiss_btn.clicked.connect(self.hide_drawer)
         dtop.addWidget(self.dismiss_btn)
         dlayout.addLayout(dtop)
 
-        self.detail_label = QLabel("Ready — configure your Gemini key in Studio to start.")
+        self.detail_label = QLabel("")
         self.detail_label.setWordWrap(True)
-        self.detail_label.setStyleSheet(
-            "color: #e2e8f0; font-size: 12px; border: none; background: transparent;"
-        )
+        self.detail_label.setStyleSheet("color: #e2e8f0; font-size: 12px; border: none; background: transparent;")
         dlayout.addWidget(self.detail_label)
 
         self.approval_row = QWidget()
         self.approval_row.setStyleSheet("background: transparent; border: none;")
         arow = QHBoxLayout(self.approval_row)
         arow.setContentsMargins(0, 2, 0, 0)
-        arow.setSpacing(8)
-        self.approve_btn = QPushButton("Approve Once")
+        arow.setSpacing(6)
+        self.approve_btn = QPushButton("Approve")
         self.approve_btn.setStyleSheet(
-            "QPushButton { background: #16a34a; color: #ffffff; border: none; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background: #15803d; }"
+            "QPushButton { background: #16a34a; color: #fff; border: none; border-radius: 7px; padding: 4px 12px; font-size: 11px; font-weight: 600; }"
         )
         self.approve_btn.clicked.connect(self.approve_clicked.emit)
         arow.addWidget(self.approve_btn)
 
         self.reject_btn = QPushButton("Reject")
         self.reject_btn.setStyleSheet(
-            "QPushButton { background: #1c2231; color: #e2e8f0; border: 1px solid #303a52; border-radius: 8px; padding: 6px 14px; font-size: 12px; }"
-            "QPushButton:hover { background: #262f45; }"
+            "QPushButton { background: #1c2231; color: #e2e8f0; border: 1px solid #303a52; border-radius: 7px; padding: 4px 12px; font-size: 11px; }"
         )
         self.reject_btn.clicked.connect(self.reject_clicked.emit)
         arow.addWidget(self.reject_btn)
 
-        self.pause_btn = QPushButton("Pause")
+        self.pause_btn = QPushButton("Stop")
         self.pause_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #94a3b8; border: 1px solid #2b344a; border-radius: 8px; padding: 6px 12px; font-size: 12px; }"
+            "QPushButton { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.40); border-radius: 7px; padding: 4px 10px; font-size: 11px; }"
         )
-        self.pause_btn.clicked.connect(self.pause_clicked.emit)
+        self.pause_btn.clicked.connect(self.stop_clicked.emit)
         arow.addWidget(self.pause_btn)
         arow.addStretch(1)
-
         self.approval_row.hide()
         dlayout.addWidget(self.approval_row)
 
         self.drawer.hide()
-        root.addWidget(self.drawer)
+        root.addWidget(self.drawer, 0, Qt.AlignmentFlag.AlignHCenter)
+
         self.adjustSize()
         self.position_top_center()
 
@@ -229,15 +323,67 @@ class FloatingCommandHUD(QWidget):
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
-            x = geo.x() + (geo.width() - self.width()) // 2
-            y = geo.y() + 14
-            self.move(x, y)
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 12)
 
-    def _submit(self) -> None:
+    def _on_send_pressed(self) -> None:
+        if self._recording:
+            self.send_clicked.emit()
+            return
+        if self.input_drawer.isVisible():
+            self._submit_text()
+        else:
+            self.input_drawer.show()
+            self.cmd_input.setFocus()
+            self.adjustSize()
+            self.position_top_center()
+
+    def _submit_text(self) -> None:
         text = self.cmd_input.text().strip()
         if text:
             self.cmd_input.clear()
+            self.input_drawer.hide()
+            self.adjustSize()
             self.command_submitted.emit(text)
+
+    def _open_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #151924; color: #f1f5f9; border: 1px solid #303a52; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; font-size: 12px; }"
+            "QMenu::item:selected { background: #6366f1; color: #ffffff; }"
+        )
+        menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
+        menu.addAction("Type Command", lambda: self._on_send_pressed())
+        menu.addSeparator()
+        menu.addAction("Mode: Guide (Overlay)", lambda: self.mode_requested.emit("guide"))
+        menu.addAction("Mode: Approve Each", lambda: self.mode_requested.emit("approve"))
+        menu.addAction("Mode: Auto Control", lambda: self.mode_requested.emit("auto"))
+        menu.addSeparator()
+        tts_act = menu.addAction("Voice Reply (Speak)")
+        tts_act.setCheckable(True)
+        tts_act.setChecked(self._tts_enabled)
+        tts_act.triggered.connect(self._toggle_tts)
+        menu.addAction("Open Practice Lab", self.practice_requested.emit)
+        menu.addSeparator()
+        menu.addAction("Emergency Stop (2× Esc)", self.stop_clicked.emit)
+        menu.addAction("Quit", self.quit_requested.emit)
+        menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomRight()))
+
+    def _toggle_tts(self, checked: bool) -> None:
+        self._tts_enabled = checked
+        self.tts_toggled.emit(checked)
+
+    def set_recording(self, active: bool) -> None:
+        self._recording = active
+        self.mic_btn.set_recording(active)
+        if active:
+            self.wave.set_visual("#ef4444", "recording")
+            self.set_state("LISTENING", "Speak now — auto-sends when you pause.", "#ef4444", show_drawer=True, active_pulse=True)
+        else:
+            self.wave.set_level(0.0)
+
+    def set_audio_level(self, level: float) -> None:
+        self.wave.set_level(level)
 
     def set_state(
         self,
@@ -254,16 +400,31 @@ class FloatingCommandHUD(QWidget):
             f"color: {dot_color}; font-weight: 700; font-size: 10px; border: none; background: transparent;"
         )
         self.detail_label.setText(detail)
-        self.orb.set_orb(dot_color, active=active_pulse)
+        t_low = title.lower()
+        if "listen" in t_low or "record" in t_low:
+            wmode = "recording"
+        elif "think" in t_low or "speak" in t_low or active_pulse:
+            wmode = "thinking"
+        elif "approv" in t_low:
+            wmode = "approval"
+        else:
+            wmode = "idle"
+        self.wave.set_visual(dot_color, wmode)
         self.approval_row.setVisible(show_approval)
         if show_drawer or show_approval:
             self.drawer.show()
         self.adjustSize()
+        self.position_top_center()
 
     def hide_drawer(self) -> None:
+        self.input_drawer.hide()
         self.approval_row.hide()
         self.drawer.hide()
         self.adjustSize()
+        self.position_top_center()
+
+    def contextMenuEvent(self, event) -> None:  # type: ignore[override]
+        self._open_menu()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

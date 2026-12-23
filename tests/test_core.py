@@ -645,3 +645,27 @@ def test_guide_mode_and_live_bridge(tmp_path: Path):
     assert bridge.inspect("gemini-2.5-flash-live").supported is True
     assert bridge.inspect("gemini-2.5-flash").sdk_ready is True
 
+
+def test_gemini_outbound_schemas_forbid_additional_properties_key():
+    """Gemini REST response_schema rejects JSON Schema 'additionalProperties'."""
+    from app.models import GeminiActionSchema, ProbeSchema, VerificationResponse, VoiceCommandSchema
+
+    for schema_cls in (GeminiActionSchema, ProbeSchema, VerificationResponse, VoiceCommandSchema):
+        schema = schema_cls.model_json_schema()
+        assert "additionalProperties" not in schema, f"{schema_cls.__name__} must not emit additionalProperties"
+
+
+def test_voice_pcm_rms_and_wav_encoding():
+    import struct
+    from app.voice import compute_pcm16_rms, pcm16_to_wav_bytes
+
+    silence = b"\x00\x00" * 320
+    assert compute_pcm16_rms(silence) == 0.0
+
+    loud = struct.pack("<320h", *([12000] * 320))
+    assert compute_pcm16_rms(loud) > 0.3
+
+    wav = pcm16_to_wav_bytes(loud, sample_rate=16000, channels=1)
+    assert wav[:4] == b"RIFF" and b"WAVE" in wav[:16]
+
+

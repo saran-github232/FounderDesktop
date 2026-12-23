@@ -53,6 +53,7 @@ from app.ui.overlay_window import ScreenAnnotationOverlay
 from app.ui.permissions_tab import PermissionsTab
 from app.ui.practice_window import PracticeWindow
 from app.ui.theme import GLOBAL_STYLESHEET
+from app.voice import LocalVoiceSpeaker, VoiceRecorder
 
 
 class _TaskWorker(QThread):
@@ -136,12 +137,29 @@ class MainWindow(QMainWindow):
         self.practice_window = PracticeWindow()
         self.overlay = ScreenAnnotationOverlay()
         self.hud = FloatingCommandHUD()
+        self.voice_recorder = VoiceRecorder(self)
+        self.voice_speaker = LocalVoiceSpeaker()
+        self.voice_recorder.level_changed.connect(self.hud.set_audio_level)
+        self.voice_recorder.speech_detected.connect(
+            lambda: self.hud.set_state(
+                "LISTENING", "Hearing you... will auto-start when you pause.", "#ef4444", show_drawer=True, active_pulse=True
+            )
+        )
+        self.voice_recorder.recording_finished.connect(self._on_voice_recorded)
+        self.voice_recorder.error_occurred.connect(self._on_voice_error)
+
         self.hud.command_submitted.connect(self._on_hud_command)
+        self.hud.mic_toggled.connect(self._on_hud_mic_toggle)
+        self.hud.send_clicked.connect(self._on_hud_send_pressed)
         self.hud.approve_clicked.connect(self._on_approve_once)
         self.hud.reject_clicked.connect(lambda: self._on_reject("rejected"))
         self.hud.pause_clicked.connect(self._on_pause)
         self.hud.stop_clicked.connect(self._on_emergency_stop)
         self.hud.expand_clicked.connect(self._restore_from_hud)
+        self.hud.mode_requested.connect(self._set_mode)
+        self.hud.practice_requested.connect(self._show_practice_window)
+        self.hud.tts_toggled.connect(self._on_tts_toggled)
+        self.hud.quit_requested.connect(self._quit_app)
 
         self.adapter: DesktopAdapter = adapter or create_platform_adapter()
         self.credentials = CredentialStore()
@@ -201,6 +219,10 @@ class MainWindow(QMainWindow):
         self._set_mode("preview")
         self.refresh_windows()
         self._load_sample_preview()
+
+        # Automatically detect and select an accessible Gemini model if a key is already saved
+        if not headless_smoke and self.credentials.has_key():
+            QTimer.singleShot(250, self._auto_select_gemini_model)
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
@@ -661,6 +683,156 @@ class MainWindow(QMainWindow):
         self.task_input.setPlainText(cmd)
         self._on_ask_gemini()
 
+    def _on_hud_mic_toggle(self) -> None:
+        if self.voice_recorder.is_recording:
+            self.voice_recorder.stop_and_emit()
+            self.hud.set_recording(False)
+            return
+        if not self.credentials.has_key():
+            self.hud.set_state(
+                "API KEY NEEDED",
+                "Open menu (⋮) → Open Studio / API Key to save your Gemini key.",
+                "#f59e0b",
+                show_drawer=True,
+            )
+            return
+        if self.voice_recorder.start():
+            self.hud.set_recording(True)
+
+    def _on_hud_send_pressed(self) -> None:
+        if self.voice_recorder.is_recording:
+            self.voice_recorder.stop_and_emit()
+            self.hud.set_recording(False)
+
+    def _on_voice_error(self, msg: str) -> None:
+        self.hud.set_recording(False)
+        self.hud.set_state("MIC ERROR", msg, "#ef4444", show_drawer=True)
+        self._set_status(msg)
+
+    def _on_tts_toggled(self, enabled: bool) -> None:
+        self.voice_speaker.enabled = enabled
+        self._set_status(f"Spoken voice reply {'enabled' if enabled else 'muted'}.")
+
+    def _quit_app(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        self.close()
+        QApplication.quit()
+
+    def _auto_select_gemini_model(self) -> None:
+        key = self.credentials.get_key()
+        if not key or self.gemini.verified_model:
+            return
+        self.hud.set_state("CONNECTING", "Checking your Gemini key...", "#6366f1", active_pulse=True)
+
+        def _probe() -> object:
+            opts = self.gemini.list_available_models(key)
+            chosen = None
+            last_err = None
+            for opt in opts[:6]:
+                try:
+                    self.gemini.verify_selected_model(key, opt.model_id)
+                    chosen = opt.model_id
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    continue
+            return (opts, chosen, last_err)
+
+        worker = _TaskWorker(_probe)
+        self._auto_model_worker = worker
+        worker.finished_ok.connect(self._on_auto_model_ready)
+        worker.failed.connect(lambda err: self.hud.set_state("GEMINI PAUSED", err[:120], "#ef4444", show_drawer=True))
+        worker.start()
+
+    def _on_auto_model_ready(self, result: object) -> None:
+        opts, chosen, last_err = result  # type: ignore[misc]
+        self.permissions_tab.model_combo.blockSignals(True)
+        self.permissions_tab.model_combo.clear()
+        for opt in opts:
+            self.permissions_tab.model_combo.addItem(f"{opt.model_id} — {opt.display_name}", opt.model_id)
+        if chosen:
+            idx = self.permissions_tab.model_combo.findData(chosen)
+            if idx >= 0:
+                self.permissions_tab.model_combo.setCurrentIndex(idx)
+            self._on_model_updated(chosen)
+            self.permissions_tab.refresh_all()
+            self.hud.set_state(
+                "READY",
+                f"Connected to {chosen}. Click the mic and speak!",
+                "#22c55e",
+                show_drawer=False,
+                active_pulse=False,
+            )
+            self._set_status(f"Gemini ready: {chosen}")
+        else:
+            self.hud.set_state(
+                "GEMINI PAUSED",
+                last_err or "Could not verify an accessible Gemini model.",
+                "#ef4444",
+                show_drawer=True,
+            )
+        self.permissions_tab.model_combo.blockSignals(False)
+
+    def _on_voice_recorded(self, wav_bytes: bytes) -> None:
+        self.hud.set_recording(False)
+        if not wav_bytes:
+            self.hud.set_state("IDLE", "No audio captured.", "#64748b", show_drawer=False)
+            return
+        if not self.gemini.selected_model:
+            self.hud.set_state(
+                "CONNECTING", "Selecting an accessible Gemini model first...", "#f59e0b", show_drawer=True
+            )
+            self._auto_select_gemini_model()
+            return
+
+        key = self.credentials.get_key()
+        model_id = self.gemini.selected_model
+        self.hud.set_state("UNDERSTANDING", "Transcribing voice with Gemini...", "#6366f1", show_drawer=True, active_pulse=True)
+
+        def _transcribe() -> object:
+            return self.gemini.understand_voice_command(api_key=key, wav_bytes=wav_bytes, model_id=model_id)
+
+        worker = _TaskWorker(_transcribe)
+        self._voice_worker = worker
+        worker.finished_ok.connect(self._on_voice_understood)
+        worker.failed.connect(self._on_gemini_step_failed)
+        worker.start()
+
+    def _on_voice_understood(self, result: object) -> None:
+        transcript = (getattr(result, "transcript", "") or "").strip()
+        reply = (getattr(result, "reply", "") or "").strip()
+        is_action = bool(getattr(result, "is_desktop_action", False))
+
+        if not transcript:
+            self.hud.set_state("DIDN'T CATCH THAT", "Tap the mic and try speaking again.", "#94a3b8", show_drawer=True)
+            return
+
+        self.task_input.setPlainText(transcript)
+        self._append_history(f"🎙 You: {transcript}")
+        if reply:
+            self._append_history(f"◈ Gemini: {reply}")
+            self.voice_speaker.speak(reply)
+
+        if is_action:
+            self.hud.set_state(
+                "WORKING",
+                f"“{transcript}”\n{reply}",
+                "#22d3ee",
+                show_drawer=True,
+                active_pulse=True,
+            )
+            # Trigger desktop planning right away!
+            self._on_ask_gemini()
+        else:
+            self.hud.set_state(
+                "GEMINI",
+                f"“{transcript}”\n{reply or 'Done.'}",
+                "#22c55e",
+                show_drawer=True,
+                active_pulse=False,
+            )
+
     # ------------------------------------------------------------------ Keyboard 2x Esc
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -1065,6 +1237,8 @@ class MainWindow(QMainWindow):
         self._auto_loop_active = False
         self._auto_timer.stop()
         self._live_timer.stop()
+        self.voice_recorder.cancel()
+        self.hud.set_recording(False)
         self.live_btn.setChecked(False)
         self._set_approval_buttons(False)
         self._pending_token = None
@@ -1073,7 +1247,7 @@ class MainWindow(QMainWindow):
         self.controller.emergency_stop("Emergency stop triggered.")
         self._append_history("■ EMERGENCY STOP — cancelled work & released inputs.")
         self._set_status("EMERGENCY STOP triggered. Held inputs released; late responses discarded.")
-        self.hud.set_state("STOPPED", "Emergency stop triggered", "#ef4444")
+        self.hud.set_state("STOPPED", "Emergency stop triggered", "#ef4444", show_drawer=True)
         self.artifacts_tab.refresh()
 
     def _test_hotkey(self) -> None:
@@ -1094,6 +1268,7 @@ class MainWindow(QMainWindow):
         try:
             self._auto_timer.stop()
             self._live_timer.stop()
+            self.voice_recorder.cancel()
             self.controller.emergency_stop("Window closed.")
             self.adapter.unregister_emergency_hotkey()
             self.overlay.close()

@@ -13,6 +13,7 @@ from app.models import (
     PlannedAction,
     ProbeSchema,
     VerificationResponse,
+    VoiceCommandSchema,
     parse_planned_action,
 )
 from app.redaction import image_to_png_bytes, redact_secrets
@@ -138,7 +139,7 @@ class GeminiAssistantClient:
                 continue
             # Skip embedding / tts / audio-only / image-generation-only models
             low = short_id.lower()
-            if any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live")):
+            if any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live", "-image")):
                 continue
             supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
             if supported:
@@ -149,7 +150,25 @@ class GeminiAssistantClient:
             desc = getattr(m, "description", None) or ""
             options.append(ModelOption(model_id=short_id, display_name=str(display), description=str(desc)[:140]))
 
-        options.sort(key=lambda o: (0 if "flash" in o.model_id.lower() else 1, o.model_id))
+        def _model_rank(o: ModelOption) -> tuple[int, float, int, str]:
+            import re
+
+            mid = o.model_id.lower()
+            if "flash" in mid and "lite" not in mid:
+                tier = 0
+            elif "flash" in mid:
+                tier = 1
+            elif "helium" in mid:
+                tier = 2
+            else:
+                tier = 3
+            is_preview = 1 if "preview" in mid or "exp" in mid else 0
+            is_deprecated = 1 if mid.startswith("gemini-2.") or mid.startswith("gemini-1.") else 0
+            m = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
+            ver = float(m.group(1)) if m else 0.0
+            return (is_deprecated, tier, -ver, is_preview, mid)
+
+        options.sort(key=_model_rank)
         if not options:
             raise GeminiUnavailableError(
                 "No accessible Gemini models supporting generateContent were returned for this key. "
@@ -336,6 +355,54 @@ class GeminiAssistantClient:
             )
             raw_text = getattr(resp, "text", None) or ""
             return VerificationResponse.model_validate_json(raw_text)
+        except GeminiUnavailableError:
+            raise
+        except Exception as exc:
+            raise _classify_api_error(exc, api_key) from exc
+
+    def understand_voice_command(
+        self,
+        *,
+        api_key: str | None,
+        wav_bytes: bytes,
+        model_id: str | None = None,
+    ) -> VoiceCommandSchema:
+        """Send recorded voice WAV directly to Gemini for transcription + spoken reply + intent."""
+        target_model = (model_id or self._selected_model or "").strip()
+        if not target_model:
+            raise GeminiUnavailableError(
+                "No Gemini model selected. Add your Gemini API key in Studio.",
+                category="no_model_selected",
+            )
+        client = self._create_client(api_key)
+        audio_part = (
+            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+            if types is not None
+            else {"mime_type": "audio/wav", "data": wav_bytes}
+        )
+        prompt = (
+            "Listen to this user voice command. Return JSON with:\n"
+            "- transcript: exact words spoken by the user (empty string if silent/unintelligible)\n"
+            "- reply: concise friendly spoken response (1 short sentence under 20 words)\n"
+            "- is_desktop_action: true if the user is asking to click, type, scroll, open, highlight, or act on their screen; false if just greeting or asking a general question."
+        )
+        try:
+            config = (
+                types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=VoiceCommandSchema,
+                    temperature=0.2,
+                )
+                if types is not None
+                else {"response_mime_type": "application/json", "response_schema": VoiceCommandSchema, "temperature": 0.2}
+            )
+            resp = client.models.generate_content(
+                model=target_model,
+                contents=[audio_part, prompt],
+                config=config,
+            )
+            raw_text = getattr(resp, "text", None) or ""
+            return VoiceCommandSchema.model_validate_json(raw_text)
         except GeminiUnavailableError:
             raise
         except Exception as exc:
