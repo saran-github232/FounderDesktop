@@ -142,6 +142,7 @@ class MainWindow(QMainWindow):
 
     _hotkey_triggered_signal = Signal()
     _activate_hotkey_signal = Signal()
+    _mic_hotkey_signal = Signal()
 
     def __init__(self, *, adapter: DesktopAdapter | None = None, headless_smoke: bool = False) -> None:
         super().__init__()
@@ -232,6 +233,7 @@ class MainWindow(QMainWindow):
 
         self._hotkey_triggered_signal.connect(self._on_emergency_stop)
         self._activate_hotkey_signal.connect(self._on_activate_hotkey)
+        self._mic_hotkey_signal.connect(self._on_mic_hotkey_toggle)
 
         # Live preview stream timer (1 FPS client-only preview when toggled on)
         self._live_timer = QTimer(self)
@@ -254,6 +256,7 @@ class MainWindow(QMainWindow):
                 ok, msg = self.adapter.register_emergency_hotkey(
                     lambda: self._hotkey_triggered_signal.emit(),
                     on_activate=lambda: self._activate_hotkey_signal.emit(),
+                    on_mic_toggle=lambda: self._mic_hotkey_signal.emit(),
                 )
             except TypeError:
                 ok, msg = self.adapter.register_emergency_hotkey(lambda: self._hotkey_triggered_signal.emit())
@@ -747,13 +750,29 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _on_activate_hotkey(self) -> None:
-        """Global Ctrl+Shift+Space activation: bring capsule forward and start listening."""
+        """Global Ctrl+Shift+Space toggle: show capsule ON if hidden, hide it OFF if visible."""
+        if self.hud.isVisible():
+            if self._continuous_mic or self.voice_recorder.is_recording:
+                self._continuous_mic = False
+                self._voice_wav_queue.clear()
+                self._command_queue.clear()
+                self.voice_recorder.cancel()
+                self.hud.set_recording(False)
+            self.overlay.clear_annotation()
+            self.hud.hide()
+            return
         self.hud.position_top_center()
         self.hud.show()
         self.hud.raise_()
         self.hud.activateWindow()
-        if not self.voice_recorder.is_recording:
-            self._on_hud_mic_toggle()
+
+    def _on_mic_hotkey_toggle(self) -> None:
+        """Global Ctrl+Shift tap: ensure capsule is visible and toggle continuous mic ON / OFF."""
+        if not self.hud.isVisible():
+            self.hud.position_top_center()
+            self.hud.show()
+            self.hud.raise_()
+        self._on_hud_mic_toggle()
 
     def _get_browser_permission_status(self) -> tuple[bool, str]:
         if self.session_trusted:
@@ -909,6 +928,18 @@ class MainWindow(QMainWindow):
             return
         self.task_input.setPlainText(clean)
 
+        # Security audit guard: immediately pause & warn on sensitive commands (zero tokens used)
+        if re.search(
+            r"\b(password|passcode|otp|2fa|cvv|pin\s*code|credit\s*card|debit\s*card|bank\s*transfer|pay\s*now|checkout|delete\s+all|format\s+disk|rm\s+-rf|powershell|cmd\.exe|regedit|uac)\b",
+            clean,
+            re.I,
+        ):
+            msg = "Paused for security. Please handle passwords, payments, deletion, or system prompts manually."
+            self._append_history("🛡 Security pause: blocked sensitive command (redacted).")
+            self.hud.set_state("SECURITY PAUSE", msg, "#f59e0b", show_drawer=True, active_pulse=False)
+            self._speak_with_echo_guard("Paused for your security. Please complete that step manually.")
+            return
+
         # 0) Local memory instruction saving (<10ms, zero cloud call!)
         mem_reply = self._handle_memory_command(clean)
         if mem_reply:
@@ -942,7 +973,9 @@ class MainWindow(QMainWindow):
                 self.memory.learn_command(clean, fast_action.model_dump(exclude_none=True))
                 self.memory_tab.refresh()
                 self.hud.set_state("DONE · <1ms", msg, "#22c55e", show_drawer=True, active_pulse=False)
-                self.voice_speaker.speak(msg, language=self._language_pref)
+                # Zero-token local voice confirmation ("Opening Google Chrome", "Closed Google Chrome", etc.)
+                spoken = msg.replace("Opened ", "Opening ").replace("Closed ", "Closing ")
+                self._speak_with_echo_guard(spoken, language=self._language_pref)
             except Exception as exc:
                 self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
             return

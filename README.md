@@ -33,9 +33,12 @@ A local, visible, **Gemini-only** Skydive-style desktop assistant for Windows (t
     6. Microphone & Local Voice Reply (in-memory mic VAD + `SAPI.SpVoice` TTS)
     7. Auto-Run Without Repeated Consent Popups (skips per-step consent modals after one-time approval)
     8. Local Memory & Command Learning (instant `<1ms` repeat cache)
-- **Global Activation Shortcut: `Ctrl+Shift+Space`**
-  - Press **`Ctrl+Shift+Space`** from any app (auto-falls back to `Ctrl+Alt+Space` if occupied) to bring the top-center voice capsule forward and start listening immediately.
-  - Press **`Ctrl+Shift+F12`** or **`2× Esc`** anytime to stop immediately.
+- **Global Shortcuts (Works From Any App)**
+  - **`Ctrl+Shift+Space`**: Toggle the top-center voice capsule **ON / OFF** (auto-falls back to `Ctrl+Alt+Space` if occupied; hiding the panel also stops continuous listening cleanly).
+  - **`Ctrl+Shift`** *(press & release together alone)*: Toggle the **continuous microphone ON / OFF** (ignores combos like `Ctrl+Shift+Space` or `Ctrl+Shift+T` so normal typing never accidentally toggles the mic).
+  - **`Ctrl+Shift+F12`** or **`2× Esc`**: Immediate **Emergency Stop** (cancels pending work, stops mic, clears queue, releases held inputs).
+- **Zero-Token Responsive Voice Confirmations**
+  - Local spoken replies (`"Opening Google Chrome"`, `"Closing Google Chrome"`, `"Paused for your security..."`) run **100% locally via Windows `SAPI.SpVoice` / macOS `say`**, consuming **zero Gemini tokens and zero API credits**.
 - **Local Memory & Adaptive Command Learning (`Local Memory` tab)**
   - Saves standing instructions, shortcut aliases (e.g., `"remember my project folder is C:\AndroidPro\FounderDesktop"`), and frequently used safe commands locally with automatic secret scrubbing.
   - Repeated safe commands execute straight from the local cache in **`< 1ms`** without waiting for a cloud round-trip. *(Stores local instructions, shortcuts, and habits read by Gemini; does not retrain neural network weights.)*
@@ -198,8 +201,8 @@ chmod +x scripts/setup.sh scripts/launch.sh
 ## Verification Status & Known Limitations
 
 - **Verified on Windows 11 x64**:
-  - `pytest -v`: **41 passed** (includes continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, Gemini-to-Gemini failover, adaptive memory cache, 8 persisted permission toggles, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
-  - Global hotkeys: `Ctrl+Shift+Space` (activate) & `Ctrl+Shift+F12` (emergency stop) both registered live
+  - `pytest -v`: **42 passed** (includes `Ctrl+Shift+Space` panel toggle, `Ctrl+Shift` mic tap, security auto-pause guard, continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, Gemini-to-Gemini failover, adaptive memory cache, 8 persisted permission toggles, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
+  - Global hotkeys: `Ctrl+Shift+Space` (panel ON/OFF), `Ctrl+Shift` tap (mic ON/OFF), & `Ctrl+Shift+F12` (emergency stop) all registered live
   - Local fast-route benchmark: `0.713ms` (`Close Google Chrome`)
   - Live Gemini verification with user key: `gemini-3.5-flash-lite` (`4.20s` probe) & `gemini-4-helium` (`10.38s` probe), `plan_fast_command` returned exact `open_url` JSON (`6.06s`)
   - Live `PrintWindow` capture (`650×325`, `1.25×` DPI), `QtMultimedia` mic input, `SAPI.SpVoice` TTS (`2` voices), tiny `196×44` capsule rest/motion waves, and one-time approval flow.

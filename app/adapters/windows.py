@@ -715,11 +715,64 @@ class WindowsDesktopAdapter(DesktopAdapter):
         self,
         on_trigger: Callable[[], None],
         on_activate: Callable[[], None] | None = None,
+        on_mic_toggle: Callable[[], None] | None = None,
     ) -> tuple[bool, str]:
-        """Register global Ctrl+Shift+F12 (stop) and optional Ctrl+Shift+Space (activate) hotkeys."""
+        """Register global hotkeys:
+          - Ctrl+Shift+F12 : Emergency Stop
+          - Ctrl+Shift+Space : Toggle capsule ON / OFF
+          - Ctrl+Shift (tap & release alone) : Toggle microphone ON / OFF
+        """
         self.unregister_emergency_hotkey()
         ready = threading.Event()
         result: dict[str, object] = {"ok": False, "msg": ""}
+        stop_evt = threading.Event()
+        self._mod_stop_evt = stop_evt
+
+        def _mod_tap_watcher() -> None:
+            """Detect clean Ctrl+Shift chord tap (released with no other key pressed)."""
+            user32 = ctypes.windll.user32
+            VK_CONTROL = 0x11
+            VK_SHIFT = 0x10
+            VK_MENU = 0x12
+            VK_LWIN = 0x5B
+            VK_RWIN = 0x5C
+            chord_down = False
+            chord_started = 0.0
+            other_key_pressed = False
+
+            while not stop_evt.is_set():
+                ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                win = bool((user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000))
+
+                if ctrl and shift and not alt and not win:
+                    if not chord_down:
+                        chord_down = True
+                        chord_started = time.monotonic()
+                        other_key_pressed = False
+                    else:
+                        # Check if any non-modifier key (Space, A-Z, 0-9, F1-F12, etc.) was pressed
+                        if not other_key_pressed:
+                            for vk in range(0x08, 0xDF):
+                                if vk in (VK_SHIFT, VK_CONTROL, VK_MENU, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, VK_LWIN, VK_RWIN):
+                                    continue
+                                if user32.GetAsyncKeyState(vk) & 0x8000:
+                                    other_key_pressed = True
+                                    break
+                elif chord_down:
+                    # Wait until both Ctrl and Shift are released
+                    if not ctrl and not shift:
+                        held = time.monotonic() - chord_started
+                        if not other_key_pressed and 0.04 <= held <= 0.85:
+                            try:
+                                if on_mic_toggle is not None:
+                                    on_mic_toggle()
+                            except Exception:
+                                pass
+                        chord_down = False
+                        other_key_pressed = False
+                time.sleep(0.025)
 
         def _loop() -> None:
             user32 = ctypes.windll.user32
@@ -744,7 +797,13 @@ class WindowsDesktopAdapter(DesktopAdapter):
                     act_registered = True
                     self._activate_label = "Ctrl+Alt+Space"
 
-            extra = f" | Activate: {self._activate_label}" if act_registered else ""
+            extra_parts = []
+            if act_registered:
+                extra_parts.append(f"Panel: {self._activate_label}")
+            if on_mic_toggle is not None:
+                extra_parts.append("Mic: Ctrl+Shift")
+                threading.Thread(target=_mod_tap_watcher, name="FounderDesktop-ModTap", daemon=True).start()
+            extra = f" | {' · '.join(extra_parts)}" if extra_parts else ""
             result["ok"] = True
             result["msg"] = f"Global emergency hotkey {DEFAULT_HOTKEY_LABEL} active.{extra}"
             self._hotkey_registered = True
@@ -766,6 +825,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
                             except Exception:
                                 pass
             finally:
+                stop_evt.set()
                 user32.UnregisterHotKey(None, self._hotkey_id)
                 if act_registered:
                     user32.UnregisterHotKey(None, self._activate_hotkey_id)
@@ -777,6 +837,9 @@ class WindowsDesktopAdapter(DesktopAdapter):
         return bool(result["ok"]), str(result["msg"])
 
     def unregister_emergency_hotkey(self) -> None:
+        evt = getattr(self, "_mod_stop_evt", None)
+        if evt is not None:
+            evt.set()
         tid = self._hotkey_thread_id
         if tid is not None:
             try:

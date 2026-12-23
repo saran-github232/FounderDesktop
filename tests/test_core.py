@@ -887,6 +887,32 @@ def test_continuous_voice_recorder_and_fifo_queue(tmp_path: Path):
     win.close()
 
 
+def test_panel_toggle_and_security_pause_guard():
+    from PySide6.QtWidgets import QApplication
+    from app.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(headless_smoke=True)
+    # Disable TTS during unit test
+    win.voice_speaker.enabled = False
+
+    # Ctrl+Shift+Space toggles panel ON then OFF
+    win.hud.hide()
+    assert not win.hud.isVisible()
+    win._on_activate_hotkey()
+    assert win.hud.isVisible()
+    win._on_activate_hotkey()
+    assert not win.hud.isVisible()
+
+    # Security auto-pause catches passwords/payments/shells/deletion immediately
+    win._on_hud_command("enter my password on this page")
+    assert "SECURITY PAUSE" in win.hud.status_label.text()
+    win._on_hud_command("run powershell script")
+    assert "SECURITY PAUSE" in win.hud.status_label.text()
+    win.close()
+
+
+
 
 
 

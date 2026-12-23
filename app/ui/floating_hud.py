@@ -220,7 +220,7 @@ class FloatingCommandHUD(QWidget):
 
         self.mic_btn = _MicButton()
         self.mic_btn.set_recording(False)
-        self.mic_btn.setToolTip("Speak command (or press Ctrl+Shift+Space from anywhere)")
+        self.mic_btn.setToolTip("Toggle continuous mic (global shortcut: Ctrl+Shift tap)")
         self.mic_btn.clicked.connect(self.mic_toggled.emit)
         prow.addWidget(self.mic_btn)
 
@@ -373,7 +373,8 @@ class FloatingCommandHUD(QWidget):
         )
         menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
         menu.addAction("Analyze Active Screen", self.analyze_screen_requested.emit)
-        menu.addAction("Type Command  (Ctrl+Shift+Space)", lambda: self._on_send_pressed())
+        menu.addAction("Type Command  (Ctrl+Shift+Space: Panel)", lambda: self._on_send_pressed())
+        menu.addAction("Toggle Mic  (Ctrl+Shift tap)", self.mic_toggled.emit)
         menu.addAction("Session / Browser Permission...", self.browser_perm_requested.emit)
         menu.addSeparator()
         lang_menu = menu.addMenu("Language (EN / తెలుగు)")
