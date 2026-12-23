@@ -58,6 +58,8 @@ from app.system_actions import (
     execute_open_app,
     execute_open_path,
     execute_open_url,
+    is_compound_command,
+    parse_youtube_search_play,
     try_local_fast_route,
 )
 from app.ui.artifacts_tab import ArtifactsTab
@@ -231,6 +233,7 @@ class MainWindow(QMainWindow):
         self._crop: CropRect | None = None
         self._masks: list[CropRect] = []
         self._active_worker: _TaskWorker | None = None
+        self._live_workers: set[_TaskWorker] = set()
         self._pending_token: ApprovalToken | None = None
         self._pending_action: PlannedAction | None = None
         self._hotkey_ok = False
@@ -775,18 +778,49 @@ class MainWindow(QMainWindow):
             self.overlay.clear_annotation()
             self.hud.hide()
             return
-        self.hud.position_top_center()
         self.hud.show()
         self.hud.raise_()
-        self.hud.activateWindow()
+        self.hud.position_top_center()
 
     def _on_mic_hotkey_toggle(self) -> None:
         """Global Ctrl+Shift tap: ensure capsule is visible and toggle continuous mic ON / OFF."""
         if not self.hud.isVisible():
-            self.hud.position_top_center()
             self.hud.show()
             self.hud.raise_()
+            self.hud.position_top_center()
         self._on_hud_mic_toggle()
+
+    def _start_worker(
+        self,
+        fn: Callable[[], object],
+        on_ok: Callable[[object], None],
+        on_err: Callable[[str], None],
+    ) -> _TaskWorker:
+        """Run blocking work in a QThread retained until `finished` (prevents Qt6Core 0xc0000409 crash)."""
+        worker = _TaskWorker(fn)
+        self._live_workers.add(worker)
+
+        def _safe_ok(res: object) -> None:
+            try:
+                on_ok(res)
+            except Exception as exc:
+                self._append_history(f"⚠ UI error: {redact_secrets(str(exc))}")
+
+        def _safe_err(err: str) -> None:
+            try:
+                on_err(err)
+            except Exception as exc:
+                self._append_history(f"⚠ Error handler issue: {redact_secrets(str(exc))}")
+
+        def _cleanup(w: _TaskWorker = worker) -> None:
+            self._live_workers.discard(w)
+            w.deleteLater()
+
+        worker.finished_ok.connect(_safe_ok)
+        worker.failed.connect(_safe_err)
+        worker.finished.connect(_cleanup)
+        worker.start()
+        return worker
 
     def _get_browser_permission_status(self) -> tuple[bool, str]:
         if self.session_trusted:
@@ -917,13 +951,11 @@ class MainWindow(QMainWindow):
                 model_id=model_id,
             )
 
-        worker = _TaskWorker(_work)
-        self._analyze_worker = worker
-        worker.finished_ok.connect(
-            lambda summary: self._on_screen_analyzed(str(summary), target.sanitized_label, time.perf_counter() - t0)
+        self._analyze_worker = self._start_worker(
+            _work,
+            lambda summary: self._on_screen_analyzed(str(summary), target.sanitized_label, time.perf_counter() - t0),
+            self._on_gemini_step_failed,
         )
-        worker.failed.connect(self._on_gemini_step_failed)
-        worker.start()
 
     def _on_screen_analyzed(self, summary: str, label: str, elapsed_s: float) -> None:
         if self.gemini.last_switch_note and self.gemini.selected_model:
@@ -969,8 +1001,42 @@ class MainWindow(QMainWindow):
             self._run_quick_screen_analysis(clean)
             return
 
-        # 1) Check learned local command cache (<1ms!) first, then rule-based fast router
-        learned = self.memory.lookup_learned_command(clean)
+        # 0.7) Multi-step compound YouTube search + optional auto-play (never truncate to just Chrome/YouTube!)
+        yt_intent = parse_youtube_search_play(clean)
+        if yt_intent is not None:
+            yt_query, wants_play = yt_intent
+            if not self.session_trusted and not self.browser_control_granted:
+                self._request_browser_permission(pending_command=clean)
+                return
+            from urllib.parse import quote_plus
+
+            yt_url = f"https://www.youtube.com/results?search_query={quote_plus(yt_query)}"
+            try:
+                msg = execute_open_url(yt_url, new_window=False)
+                self.memory.record_command(clean, f"YouTube search: {yt_query}")
+                self._append_history(f"⚡ YouTube search '{yt_query}' — {msg}")
+            except Exception as exc:
+                self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+                return
+
+            if wants_play and self.gemini.selected_model:
+                self.hud.set_state(
+                    "STEP 2/2 · OPENING VIDEO",
+                    f"Searched YouTube for “{yt_query}”. Opening & playing the top video...",
+                    "#22d3ee",
+                    show_drawer=True,
+                    active_pulse=True,
+                )
+                self._speak_with_echo_guard(f"Searching YouTube for {yt_query} and playing the top video.")
+                QTimer.singleShot(2800, lambda q=yt_query: self._followup_play_youtube_top_result(q))
+            else:
+                self.hud.set_state("DONE", f"Opened YouTube search for “{yt_query}”.", "#22c55e", show_drawer=True, active_pulse=False)
+                self._speak_with_echo_guard(f"Opened YouTube search for {yt_query}.")
+            return
+
+        # 1) Check learned local command cache (<1ms!) for single-step commands only
+        compound = is_compound_command(clean)
+        learned = None if compound else self.memory.lookup_learned_command(clean)
         fast_action: PlannedAction | None = None
         if learned is not None:
             try:
@@ -978,7 +1044,7 @@ class MainWindow(QMainWindow):
                 fast_action = PlannedAction.model_validate(learned_payload)
             except Exception:
                 fast_action = None
-        if fast_action is None:
+        if fast_action is None and not compound:
             fast_action = try_local_fast_route(clean, aliases=self.memory.data.aliases)
         if fast_action is not None:
             if not self.session_trusted and not self.browser_control_granted:
@@ -1028,6 +1094,19 @@ class MainWindow(QMainWindow):
                 return w
         return None
 
+    def _followup_play_youtube_top_result(self, query: str) -> None:
+        """Step 2 of YouTube play commands: focus Chrome and let Gemini click the first matching video."""
+        bwin = self._select_open_browser_window()
+        if bwin is None:
+            self.hud.set_state("READY", f"Opened YouTube search for “{query}”. Click a video to play.", "#f59e0b", show_drawer=True)
+            return
+        self.controller.input_enabled = True
+        self._set_mode("auto")
+        self.task_input.setPlainText(
+            f"Click the first video result thumbnail or title matching '{query}' on YouTube so it opens and plays, then return done."
+        )
+        self._on_ask_gemini()
+
     def _run_fast_browser_command(self, command: str) -> None:
         bname = self._installed_browsers[0][0] if self._installed_browsers else "default browser"
         key = self.credentials.get_key()
@@ -1044,11 +1123,11 @@ class MainWindow(QMainWindow):
                 model_id=model_id,
             )
 
-        worker = _TaskWorker(_work)
-        self._fast_worker = worker
-        worker.finished_ok.connect(lambda action: self._on_fast_browser_action(action, command, bname, None))
-        worker.failed.connect(self._on_gemini_step_failed)
-        worker.start()
+        self._fast_worker = self._start_worker(
+            _work,
+            lambda action: self._on_fast_browser_action(action, command, bname, None),
+            self._on_gemini_step_failed,
+        )
 
     def _on_fast_browser_action(self, action: PlannedAction, command: str, bname: str, _bexe: str | None) -> None:
         if self.gemini.last_switch_note and self.gemini.selected_model:
@@ -1057,8 +1136,10 @@ class MainWindow(QMainWindow):
         if action.action in ("open_url", "open_app", "close_app", "open_path", "browser_tab"):
             try:
                 msg = self._execute_local_action(action, command)
-                self.memory.learn_command(command, action.model_dump(exclude_none=True))
-                self.memory_tab.refresh()
+                # Do NOT cache compound multi-step commands so they never get truncated on repeats
+                if not is_compound_command(command):
+                    self.memory.learn_command(command, action.model_dump(exclude_none=True))
+                    self.memory_tab.refresh()
             except Exception as exc:
                 self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
                 return
@@ -1100,12 +1181,19 @@ class MainWindow(QMainWindow):
                 show_drawer=True,
             )
             return
-        # Show listening indicator immediately so Ctrl+Shift feels instant
+        # Flip indicator IMMEDIATELY so Ctrl+Shift feels zero-lag, then open audio device right after paint
+        self._continuous_mic = True
         self.hud.set_recording(True)
-        if self.voice_recorder.start():
-            self._continuous_mic = True
-        else:
-            self.hud.set_recording(False)
+        self.hud.repaint()
+
+        def _deferred_start() -> None:
+            if not self._continuous_mic:
+                return
+            if not self.voice_recorder.start():
+                self._continuous_mic = False
+                self.hud.set_recording(False)
+
+        QTimer.singleShot(0, _deferred_start)
 
     def _on_hud_send_pressed(self) -> None:
         if self.voice_recorder.is_recording:
@@ -1172,11 +1260,11 @@ class MainWindow(QMainWindow):
                     continue
             return (opts, chosen, last_err)
 
-        worker = _TaskWorker(_probe)
-        self._auto_model_worker = worker
-        worker.finished_ok.connect(self._on_auto_model_ready)
-        worker.failed.connect(lambda err: self.hud.set_state("GEMINI PAUSED", err[:120], "#ef4444", show_drawer=True))
-        worker.start()
+        self._auto_model_worker = self._start_worker(
+            _probe,
+            self._on_auto_model_ready,
+            lambda err: self.hud.set_state("GEMINI PAUSED", err[:120], "#ef4444", show_drawer=True),
+        )
 
     def _on_auto_model_ready(self, result: object) -> None:
         opts, chosen, last_err = result  # type: ignore[misc]
@@ -1265,11 +1353,11 @@ class MainWindow(QMainWindow):
                 api_key=key, wav_bytes=wav_bytes, language_pref=lang, model_id=model_id
             )
 
-        worker = _TaskWorker(_transcribe)
-        self._voice_worker = worker
-        worker.finished_ok.connect(self._on_voice_understood)
-        worker.failed.connect(self._on_voice_worker_failed)
-        worker.start()
+        self._voice_worker = self._start_worker(
+            _transcribe,
+            self._on_voice_understood,
+            self._on_voice_worker_failed,
+        )
 
     def _on_voice_worker_failed(self, err: str) -> None:
         self._voice_worker_busy = False
@@ -1535,11 +1623,11 @@ class MainWindow(QMainWindow):
                 masks=masks_copy,
             )
 
-        worker = _TaskWorker(_work)
-        self._active_worker = worker
-        worker.finished_ok.connect(self._on_gemini_step_ready)
-        worker.failed.connect(self._on_gemini_step_failed)
-        worker.start()
+        self._active_worker = self._start_worker(
+            _work,
+            self._on_gemini_step_ready,
+            self._on_gemini_step_failed,
+        )
 
     def _auto_next_step(self) -> None:
         if not self._auto_loop_active or self.controller.stopped or self.controller.paused:
@@ -1855,6 +1943,11 @@ class MainWindow(QMainWindow):
                 self._tray.hide()
             self.controller.emergency_stop("Window closed.")
             self.adapter.unregister_emergency_hotkey()
+            for w in list(getattr(self, "_live_workers", ())):
+                try:
+                    w.wait(1200)
+                except Exception:
+                    pass
             self.overlay.close()
             self.hud.close()
             self.practice_window.close()

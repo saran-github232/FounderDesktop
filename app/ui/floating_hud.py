@@ -212,11 +212,7 @@ class FloatingCommandHUD(QWidget):
         self.pill.setStyleSheet(
             "QFrame { background: rgba(12, 15, 24, 246); border: 1px solid #35415e; border-radius: 23px; }"
         )
-        pill_shadow = QGraphicsDropShadowEffect(self.pill)
-        pill_shadow.setBlurRadius(24)
-        pill_shadow.setOffset(0, 6)
-        pill_shadow.setColor(QColor(0, 0, 0, 155))
-        self.pill.setGraphicsEffect(pill_shadow)
+        # Lightweight translucent border (no software blur effect on animated pill -> crisp 60fps toggle!)
         prow = QHBoxLayout(self.pill)
         prow.setContentsMargins(12, 5, 8, 5)
         prow.setSpacing(8)
@@ -286,11 +282,6 @@ class FloatingCommandHUD(QWidget):
         self.drawer.setStyleSheet(
             "QFrame { background: rgba(14, 17, 27, 248); border: 1px solid #303c58; border-radius: 18px; }"
         )
-        drawer_shadow = QGraphicsDropShadowEffect(self.drawer)
-        drawer_shadow.setBlurRadius(28)
-        drawer_shadow.setOffset(0, 8)
-        drawer_shadow.setColor(QColor(0, 0, 0, 160))
-        self.drawer.setGraphicsEffect(drawer_shadow)
         dlayout = QVBoxLayout(self.drawer)
         dlayout.setContentsMargins(14, 10, 12, 10)
         dlayout.setSpacing(6)

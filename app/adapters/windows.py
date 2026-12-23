@@ -794,7 +794,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
                             if user32.GetAsyncKeyState(vk) & 0x8000:
                                 other_key_pressed = True
                                 break
-                time.sleep(0.012)
+                time.sleep(0.010)
 
         def _loop() -> None:
             user32 = ctypes.windll.user32

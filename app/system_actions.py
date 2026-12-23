@@ -227,14 +227,87 @@ def normalize_multilingual_command(command: str) -> str:
     return out
 
 
-def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) -> PlannedAction | None:
-    """Parse common everyday commands (English, Telugu & Tanglish) locally in <1ms without calling Gemini.
+def is_compound_command(command: str) -> bool:
+    """Return True if the user asked for multiple chained steps (e.g., 'open chrome, search..., play...')."""
+    low = normalize_multilingual_command(command).lower().strip()
+    if "," in low or " then " in low or " and then " in low:
+        return True
+    if " and " in low and not re.match(r"^(?:open\s+(?:youtube|google)\s+and\s+search(?:\s+for)?\s+[^,]+)$", low):
+        return True
+    return False
 
-    Returns a validated PlannedAction for safe open/close/folder/URL commands, or None
-    to fall through to Gemini reasoning.
+
+def parse_youtube_search_play(command: str) -> tuple[str, bool] | None:
+    """Extract (search_query, should_auto_play) from YouTube search/play compound commands.
+
+    Examples:
+      - "open Chrome, search for YouTube, search the best song in YouTube, and open it and play that video"
+        -> ("best song", True)
+      - "open chrome and play trending songs on youtube"
+        -> ("trending songs", True)
+      - "play kesariya on youtube"
+        -> ("kesariya", True)
+      - "search lo-fi beats on youtube"
+        -> ("lo-fi beats", False)
     """
     raw = normalize_multilingual_command(command)
     if not raw:
+        return None
+    low = re.sub(r"[.!?]+$", "", raw.lower()).strip()
+    if "youtube" not in low:
+        return None
+
+    wants_play = bool(
+        re.search(r"\b(play|watch|open\s+(?:it|the\s+first|first\s+video|that\s+video|a\s+video|top\s+video))\b", low)
+    )
+
+    query = ""
+    # Priority 1: explicit "search (for) <query> (in|on) youtube"
+    matches = re.findall(r"search(?:\s+for)?\s+([^,]+?)(?:\s+(?:in|on)\s+youtube\b|\s*,|\s+and\b|$)", low)
+    for m in matches:
+        cand = m.strip()
+        # Skip boilerplate "search for youtube" itself!
+        if cand in ("youtube", "for youtube", "the youtube", "it", "video", ""):
+            continue
+        query = cand
+    # Priority 2: "play <query> (on|in) youtube"
+    if not query:
+        m_play = re.search(r"\bplay\s+(?:me\s+)?(.+?)\s+(?:on|in)\s+youtube\b", low)
+        if m_play:
+            cand = m_play.group(1).strip()
+            if cand not in ("it", "that", "that video", "this", "first video", "the video", ""):
+                query = cand
+    # Priority 3: "youtube (and) play <query>" or "open youtube and search <query>"
+    if not query:
+        m_after = re.search(r"\byoutube\s+(?:and\s+|,\s*)?(?:search(?:\s+for)?|play)\s+([^,]+?)(?:\s+and\s+(?:open|play)|$)", low)
+        if m_after:
+            cand = m_after.group(1).strip()
+            if cand not in ("it", "that", "that video", "first video", "the video", ""):
+                query = cand
+
+    if not query:
+        return None
+
+    # Clean leading/trailing filler words ("the", "that video", "and open it")
+    query = re.sub(r"^(?:the|a|an|for|me)\s+", "", query).strip()
+    query = re.sub(r"\s+(?:and\s+(?:open|play).*|on\s+youtube|in\s+youtube|video)$", "", query).strip()
+    query = re.sub(r"\s+", " ", query)
+    if not query or query in ("youtube", "it", "that", "video"):
+        return None
+    return query, wants_play
+
+
+def try_local_fast_route(command: str, aliases: dict[str, str] | None = None) -> PlannedAction | None:
+    """Parse common everyday commands (English, Telugu & Tanglish) locally in <1ms without calling Gemini.
+
+    Returns a validated PlannedAction for safe single-step open/close/folder/URL commands, or None
+    for compound/multi-step commands so they never get truncated to just step 1.
+    """
+    raw = normalize_multilingual_command(command)
+    if not raw:
+        return None
+    # Never truncate compound multi-step commands like "open chrome, search youtube, and play..."
+    if is_compound_command(raw):
         return None
     low = re.sub(r"[.!?]+$", "", raw.lower()).strip()
 
@@ -691,11 +764,10 @@ def execute_open_url(url: str, *, new_window: bool = False) -> str:
             try:
                 import time
                 import win32clipboard
-                from app.adapters.windows import WindowsDesktopAdapter
 
                 _focus_hwnd(hwnd)
                 _send_chord([0x11, 0x54])  # Ctrl+T (new tab in SAME window)
-                time.sleep(0.09)
+                time.sleep(0.08)
                 # Copy URL to clipboard temporarily and Ctrl+V -> Enter (fast & reliable)
                 old_clip = None
                 try:
@@ -709,12 +781,12 @@ def execute_open_url(url: str, *, new_window: bool = False) -> str:
                 finally:
                     win32clipboard.CloseClipboard()
                 _send_chord([0x11, 0x56])  # Ctrl+V
-                time.sleep(0.05)
+                time.sleep(0.04)
                 _send_chord([0x0D])  # Enter
                 # Restore previous clipboard if any
                 if old_clip is not None:
                     try:
-                        time.sleep(0.15)
+                        time.sleep(0.12)
                         win32clipboard.OpenClipboard()
                         win32clipboard.EmptyClipboard()
                         win32clipboard.SetClipboardText(old_clip, win32clipboard.CF_UNICODETEXT)

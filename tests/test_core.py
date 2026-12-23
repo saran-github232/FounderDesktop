@@ -963,6 +963,44 @@ def test_preferred_gemini_model_persistence_and_runtime_file_error(tmp_path: Pat
     assert "TLS/runtime file" in str(err)
 
 
+def test_compound_youtube_play_routing_and_qthread_lifecycle():
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app.system_actions import is_compound_command, parse_youtube_search_play, try_local_fast_route
+    from app.ui.main_window import MainWindow
+
+    # Compound commands must NEVER be truncated to just "open chrome"
+    prompt = "open Chrome, search for YouTube, search the best song in YouTube, and open it and play that video"
+    assert is_compound_command(prompt) is True
+    assert try_local_fast_route(prompt) is None
+    assert parse_youtube_search_play(prompt) == ("best song", True)
+    assert parse_youtube_search_play("open chrome and play trending songs on youtube") == ("trending songs", True)
+    assert parse_youtube_search_play("play kesariya on youtube") == ("kesariya", True)
+    assert parse_youtube_search_play("search lo-fi beats on youtube") == ("lo-fi beats", False)
+
+    # Rapid back-to-back _start_worker calls must never destroy a running QThread (Qt6Core 0xc0000409)
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(headless_smoke=True)
+    results = []
+    for i in range(6):
+        win._fast_worker = win._start_worker(
+            lambda idx=i: (time.sleep(0.05), idx)[1],
+            lambda r: results.append(r),
+            lambda _e: None,
+        )
+    deadline = time.monotonic() + 3.0
+    while len(results) < 6 and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    # Drain finished cleanup signals
+    for _ in range(5):
+        app.processEvents()
+        time.sleep(0.01)
+    assert sorted(results) == [0, 1, 2, 3, 4, 5]
+    assert len(win._live_workers) == 0
+    win.close()
+
+
 
 
 

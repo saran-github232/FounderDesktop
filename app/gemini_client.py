@@ -338,7 +338,7 @@ class GeminiAssistantClient:
             f"You are a super-fast Gemini local desktop agent controlling {bname} and ordinary Windows/macOS apps. "
             "You fluently understand English, Telugu (తెలుగు), and Telugu-English mixed (Tanglish) commands. "
             "Choose the fastest safe single action:\n"
-            "- open_url: open a website or search (set url to a valid https:// URL). Default reuses the existing browser window via new tab; set new_window=true ONLY if user asks for a new window.\n"
+            "- open_url: open a website or search (set url to a valid https:// URL). For YouTube songs/videos, use https://www.youtube.com/results?search_query=<url-encoded-query> (NOT /feed/trending). Default reuses the existing browser window via new tab; set new_window=true ONLY if user asks for a new window.\n"
             "- browser_tab: control tabs inside the SAME browser window (tab_action in: new_tab, close_tab, reopen_tab, next_tab, prev_tab).\n"
             "- open_app: launch an ordinary app (app_name in: chrome, edge, brave, firefox, explorer, notepad, calculator, paint, vscode, settings).\n"
             "- close_app: gracefully close an ordinary app (same app_name allowlist).\n"

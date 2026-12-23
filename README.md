@@ -207,7 +207,7 @@ chmod +x scripts/setup.sh scripts/launch.sh
 ## Verification Status & Known Limitations
 
 - **Verified on Windows 11 x64**:
-  - `pytest -v`: **44 passed** (includes `Ctrl+Tab` panel toggle, `Ctrl+Shift` mic tap, persisted Gemini preferred model & failover, TLS/runtime error classification, security auto-pause guard, continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, adaptive memory cache, 8 persisted permission toggles, same-window File Explorer & browser tabs, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
+  - `pytest -v`: **45 passed** (includes compound YouTube search+play routing, rapid multi-`QThread` lifecycle safety preventing `Qt6Core.dll 0xc0000409`, `Ctrl+Tab` panel toggle, `Ctrl+Shift` mic tap, persisted Gemini preferred model & failover, TLS/runtime error classification, security auto-pause guard, continuous multi-utterance mic & FIFO command queue, echo guard, Telugu/Tanglish routing, fast JPEG screen compression, adaptive memory cache, 8 persisted permission toggles, same-window File Explorer & browser tabs, `open_url`, `open_app`/`close_app`/`open_path`, voice PCM/WAV, schema, policy, DPI, approvals, redaction, `2× Esc`, cursor takeover, and Guide mode)
   - Global hotkeys: `Ctrl+Tab` (panel ON/OFF), `Ctrl+Shift` tap (mic ON/OFF), & `Ctrl+Shift+F12` (emergency stop) all registered live
   - Local fast-route benchmark: `0.713ms` (`Close Google Chrome`)
   - Live Gemini verification with user key: `gemini-3.5-flash-lite` (`4.20s` probe) & `gemini-4-helium` (`10.38s` probe), `plan_fast_command` returned exact `open_url` JSON (`6.06s`)
