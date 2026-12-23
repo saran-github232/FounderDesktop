@@ -669,3 +669,31 @@ def test_voice_pcm_rms_and_wav_encoding():
     assert wav[:4] == b"RIFF" and b"WAVE" in wav[:16]
 
 
+def test_open_url_validation_and_browser_detection():
+    ok = parse_planned_action({
+        "action": "open_url",
+        "target": "YouTube search",
+        "url": "https://www.youtube.com/results?search_query=founder+labs",
+        "expected_change": "Browser opens search results",
+        "reason": "Open requested YouTube search",
+    })
+    assert ok.action == "open_url" and ok.url.startswith("https://")
+
+    for bad_url in (
+        "javascript:alert(1)",
+        "file:///C:/Windows/System32/cmd.exe",
+        "https://example.com;rm -rf /",
+        "ftp://example.com/file",
+        "not-a-url",
+    ):
+        with pytest.raises(ValueError):
+            parse_planned_action({
+                "action": "open_url",
+                "target": "Bad URL",
+                "url": bad_url,
+                "expected_change": "x",
+                "reason": "y",
+            })
+
+
+

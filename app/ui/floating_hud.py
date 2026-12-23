@@ -179,6 +179,7 @@ class FloatingCommandHUD(QWidget):
     expand_clicked = Signal()
     mode_requested = Signal(str)
     practice_requested = Signal()
+    browser_perm_requested = Signal()
     tts_toggled = Signal(bool)
     quit_requested = Signal()
 
@@ -368,6 +369,7 @@ class FloatingCommandHUD(QWidget):
         )
         menu.addAction("Open Studio / API Key", self.expand_clicked.emit)
         menu.addAction("Type Command", lambda: self._on_send_pressed())
+        menu.addAction("Browser Permission...", self.browser_perm_requested.emit)
         menu.addSeparator()
         menu.addAction("Mode: Guide (Overlay)", lambda: self.mode_requested.emit("guide"))
         menu.addAction("Mode: Approve Each", lambda: self.mode_requested.emit("approve"))
@@ -399,6 +401,10 @@ class FloatingCommandHUD(QWidget):
 
     def set_audio_level(self, level: float) -> None:
         self.wave.set_level(level)
+
+    def set_approval_labels(self, approve_text: str = "Approve", reject_text: str = "Reject") -> None:
+        self.approve_btn.setText(approve_text)
+        self.reject_btn.setText(reject_text)
 
     def set_state(
         self,

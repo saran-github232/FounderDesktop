@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Callable
 
@@ -158,8 +159,22 @@ class MainWindow(QMainWindow):
         self.hud.expand_clicked.connect(self._restore_from_hud)
         self.hud.mode_requested.connect(self._set_mode)
         self.hud.practice_requested.connect(self._show_practice_window)
+        self.hud.browser_perm_requested.connect(self._prompt_browser_permission_toggle)
         self.hud.tts_toggled.connect(self._on_tts_toggled)
         self.hud.quit_requested.connect(self._quit_app)
+
+        # Explicit browser control permission state (ALWAYS asks user before controlling browser!)
+        self.browser_control_granted: bool = False
+        self._pending_browser_command: str | None = None
+        self._awaiting_browser_permission: bool = False
+        self._queued_command: str | None = None
+        self._installed_browsers: list[tuple[str, str]] = []
+        try:
+            from app.adapters.windows import detect_installed_browsers
+
+            self._installed_browsers = detect_installed_browsers()
+        except Exception:
+            self._installed_browsers = []
 
         self.adapter: DesktopAdapter = adapter or create_platform_adapter()
         self.credentials = CredentialStore()
@@ -250,6 +265,8 @@ class MainWindow(QMainWindow):
             gemini=self.gemini,
             artifacts=self.artifacts,
             get_hotkey_status=lambda: (self._hotkey_ok, self._hotkey_msg),
+            get_browser_status=self._get_browser_permission_status,
+            on_toggle_browser_perm=self._prompt_browser_permission_toggle,
         )
         self.permissions_tab.input_mode_changed.connect(self._on_input_mode_changed)
         self.permissions_tab.gemini_model_changed.connect(self._on_model_updated)
@@ -680,9 +697,144 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _get_browser_permission_status(self) -> tuple[bool, str]:
+        if self._installed_browsers:
+            bname = self._installed_browsers[0][0]
+            if self.browser_control_granted:
+                return True, f"Allowed for this session ({bname}). Click Test to revoke."
+            return False, f"Not granted yet ({bname} detected). You will be asked before any browser action."
+        return self.browser_control_granted, (
+            "Allowed for default browser." if self.browser_control_granted else "Not granted yet."
+        )
+
+    def _prompt_browser_permission_toggle(self) -> None:
+        if self.browser_control_granted:
+            self.browser_control_granted = False
+            self._awaiting_browser_permission = False
+            self.hud.set_approval_labels("Approve", "Reject")
+            self.hud.set_state("BROWSER REVOKED", "Browser control permission revoked.", "#f59e0b", show_drawer=True)
+            self.permissions_tab.refresh_all()
+            return
+        self._request_browser_permission(pending_command=None)
+
+    def _is_browser_command(self, cmd: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(browser|chrome|edge|firefox|brave|open\s+web|open\s+site|open\s+url|open\s+http|"
+                r"website|youtube|google|github|reddit|wikipedia|gmail|search\s+for|search\s+on|look\s+up|"
+                r"browse|go\s+to\s+\S+\.\w+|visit\s+\S+\.\w+|open\s+[a-z0-9\-]+\.(?:com|org|net|io|dev|ai|edu))\b",
+                cmd,
+                re.I,
+            )
+        )
+
+    def _request_browser_permission(self, pending_command: str | None) -> None:
+        bname = self._installed_browsers[0][0] if self._installed_browsers else "your default browser"
+        self._pending_browser_command = pending_command
+        self._awaiting_browser_permission = True
+        self.hud.set_approval_labels("Allow Browser", "Deny")
+        self.hud.set_state(
+            "BROWSER PERMISSION",
+            f"Allow FounderDesktop to open & control {bname}?",
+            "#f59e0b",
+            show_drawer=True,
+            show_approval=True,
+            active_pulse=False,
+        )
+        self.voice_speaker.speak(f"Can I open and control {bname}?")
+
+    def _select_open_browser_window(self) -> WindowInfo | None:
+        self.refresh_windows()
+        for w in self._windows:
+            if w.process_name.lower() in ("chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe"):
+                self._selected_window = w
+                return w
+        return None
+
     def _on_hud_command(self, cmd: str) -> None:
-        self.task_input.setPlainText(cmd)
+        clean = (cmd or "").strip()
+        if not clean:
+            return
+        self.task_input.setPlainText(clean)
+
+        # If model isn't ready yet, queue command and auto-connect Gemini seamlessly!
+        if not self.gemini.selected_model:
+            if self.credentials.has_key():
+                self._queued_command = clean
+                self.hud.set_state("CONNECTING", "Connecting Gemini to run your command...", "#6366f1", show_drawer=True, active_pulse=True)
+                self._auto_select_gemini_model()
+            else:
+                self.hud.set_state(
+                    "API KEY NEEDED",
+                    "Open menu (⋮) → Open Studio / API Key to add your Gemini key.",
+                    "#f59e0b",
+                    show_drawer=True,
+                )
+            return
+
+        # Browser commands ALWAYS check explicit browser permission first!
+        if self._is_browser_command(clean):
+            if not self.browser_control_granted:
+                self._request_browser_permission(pending_command=clean)
+                return
+            self._run_fast_browser_command(clean)
+            return
+
+        # Ordinary window command: ensure a real target exists and avoid blocking behind off-screen dialog
+        self.refresh_windows()
+        if self._selected_window is not None and not self.controller.input_enabled:
+            # Ask quick permission via HUD approve button or move to Approve mode cleanly
+            self._set_mode("approve")
         self._on_ask_gemini()
+
+    def _run_fast_browser_command(self, command: str) -> None:
+        bname = self._installed_browsers[0][0] if self._installed_browsers else "default browser"
+        bexe = self._installed_browsers[0][1] if self._installed_browsers else None
+        key = self.credentials.get_key()
+        model_id = self.gemini.selected_model
+        self.hud.set_state("WORKING", f"Opening in {bname}...", "#6366f1", show_drawer=True, active_pulse=True)
+
+        def _work() -> object:
+            return self.gemini.plan_fast_command(
+                api_key=key,
+                command=command,
+                browser_name=bname,
+                model_id=model_id,
+            )
+
+        worker = _TaskWorker(_work)
+        self._fast_worker = worker
+        worker.finished_ok.connect(lambda action: self._on_fast_browser_action(action, command, bname, bexe))
+        worker.failed.connect(self._on_gemini_step_failed)
+        worker.start()
+
+    def _on_fast_browser_action(self, action: PlannedAction, command: str, bname: str, bexe: str | None) -> None:
+        if action.action == "open_url" and action.url:
+            try:
+                from app.adapters.windows import open_url_in_browser
+
+                open_url_in_browser(action.url, preferred_exe=bexe)
+            except Exception as exc:
+                self.hud.set_state("BLOCKED", str(exc), "#ef4444", show_drawer=True)
+                return
+            msg = f"Opened {action.target} in {bname}."
+            self._append_history(f"🌐 {msg}")
+            self.hud.set_state("DONE", msg, "#22c55e", show_drawer=True, active_pulse=False)
+            self.voice_speaker.speak(f"Opened {action.target}")
+            # Refresh windows briefly after launch so browser is ready for follow-up UI steps
+            QTimer.singleShot(1400, self._select_open_browser_window)
+            return
+
+        # Not a direct URL — fall through to visual UI control on open browser window
+        bwin = self._select_open_browser_window()
+        if bwin is not None:
+            self._set_mode("approve")
+            self.task_input.setPlainText(command)
+            self._on_ask_gemini()
+        else:
+            msg = action.reason or "Open your browser or rephrase with a website/search."
+            self.hud.set_state("READY", msg, "#f59e0b", show_drawer=True)
+            self.voice_speaker.speak(msg)
 
     def _on_hud_mic_toggle(self) -> None:
         if self.voice_recorder.is_recording:
@@ -760,12 +912,16 @@ class MainWindow(QMainWindow):
             self.permissions_tab.refresh_all()
             self.hud.set_state(
                 "READY",
-                f"Connected to {chosen}. Click the mic and speak!",
+                f"Connected to {chosen}. Tap the mic or type a command!",
                 "#22c55e",
                 show_drawer=False,
                 active_pulse=False,
             )
             self._set_status(f"Gemini ready: {chosen}")
+            if self._queued_command:
+                queued = self._queued_command
+                self._queued_command = None
+                QTimer.singleShot(150, lambda c=queued: self._on_hud_command(c))
         else:
             self.hud.set_state(
                 "GEMINI PAUSED",
@@ -823,8 +979,7 @@ class MainWindow(QMainWindow):
                 show_drawer=True,
                 active_pulse=True,
             )
-            # Trigger desktop planning right away!
-            self._on_ask_gemini()
+            self._on_hud_command(transcript)
         else:
             self.hud.set_state(
                 "GEMINI",
@@ -1165,6 +1320,21 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(enabled)
 
     def _on_approve_once(self) -> None:
+        if self._awaiting_browser_permission:
+            self._awaiting_browser_permission = False
+            self.browser_control_granted = True
+            self.hud.set_approval_labels("Approve", "Reject")
+            self.permissions_tab.refresh_all()
+            cmd = self._pending_browser_command
+            self._pending_browser_command = None
+            bname = self._installed_browsers[0][0] if self._installed_browsers else "browser"
+            self._append_history(f"✓ Browser permission granted for {bname}.")
+            if cmd:
+                self._run_fast_browser_command(cmd)
+            else:
+                self.hud.set_state("READY", f"Browser control enabled for {bname}.", "#22c55e", show_drawer=True)
+            return
+
         if self._pending_token is None or self._pending_action is None or self._selected_window is None:
             return
         if not self.controller.input_enabled:
@@ -1211,6 +1381,16 @@ class MainWindow(QMainWindow):
         self.artifacts_tab.refresh()
 
     def _on_reject(self, decision: str) -> None:
+        if self._awaiting_browser_permission:
+            self._awaiting_browser_permission = False
+            self._pending_browser_command = None
+            self.browser_control_granted = False
+            self.hud.set_approval_labels("Approve", "Reject")
+            self.permissions_tab.refresh_all()
+            self._append_history("✕ Browser permission denied; no browser opened.")
+            self.hud.set_state("DENIED", "Browser access denied.", "#f59e0b", show_drawer=True)
+            return
+
         self._auto_loop_active = False
         self._pending_token = None
         self._pending_action = None

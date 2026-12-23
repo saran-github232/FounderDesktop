@@ -110,6 +110,8 @@ class PermissionsTab(QWidget):
         gemini: GeminiAssistantClient,
         artifacts: ArtifactStore,
         get_hotkey_status,
+        get_browser_status=None,
+        on_toggle_browser_perm=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -118,6 +120,8 @@ class PermissionsTab(QWidget):
         self._gemini = gemini
         self._artifacts = artifacts
         self._get_hotkey_status = get_hotkey_status
+        self._get_browser_status = get_browser_status
+        self._on_toggle_browser_perm = on_toggle_browser_perm
         self._models_cache: list[ModelOption] = []
 
         outer = QVBoxLayout(self)
@@ -346,6 +350,9 @@ class PermissionsTab(QWidget):
             QMessageBox.information(self, "Artifact Storage Test", f"Writable: {ok}\nPath: {format_safe_storage_label()}\n{msg}")
         elif key == "stop":
             self.request_hotkey_test.emit()
+        elif key == "browser":
+            if self._on_toggle_browser_perm is not None:
+                self._on_toggle_browser_perm()
         self.refresh_all()
 
     def _handle_open_settings(self, key: str) -> None:
@@ -413,7 +420,20 @@ class PermissionsTab(QWidget):
             detail=hk_msg,
             why_needed="Cancels pending requests, releases held inputs, and discards late responses immediately.",
         )
-        return [cap, inp, gem, storage, stop]
+        items = [cap, inp, gem, storage, stop]
+        if self._get_browser_status is not None:
+            b_ok, b_msg = self._get_browser_status()
+            items.insert(
+                2,
+                PermissionStatus(
+                    name="Browser Control (Open & Navigate)",
+                    key="browser",
+                    state="granted" if b_ok else "denied",
+                    detail=b_msg,
+                    why_needed="Required before FounderDesktop can open URLs or control your browser window. Click Test to toggle.",
+                ),
+            )
+        return items
 
     def refresh_all(self) -> None:
         while self._cards_layout.count():

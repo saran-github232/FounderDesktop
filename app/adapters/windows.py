@@ -154,6 +154,61 @@ def _get_process_image_name(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+# Background OS overlay/shell hosts excluded from ordinary target picker
+_IGNORED_PROCESS_NAMES = frozenset({
+    "nvidia overlay.exe",
+    "nvidia share.exe",
+    "textinputhost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "lockapp.exe",
+    "systemsettingsbroker.exe",
+})
+
+# Supported ordinary browsers (explicit user permission required before controlling)
+BROWSER_PROCESS_NAMES = frozenset({
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "opera.exe",
+})
+
+
+def detect_installed_browsers() -> list[tuple[str, str]]:
+    """Return list of (display_name, executable_path) for installed desktop browsers."""
+    import shutil
+
+    specs = [
+        ("Google Chrome", [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"], "chrome"),
+        ("Microsoft Edge", [r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"], "msedge"),
+        ("Brave", [r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"], "brave"),
+        ("Firefox", [r"C:\Program Files\Mozilla Firefox\firefox.exe"], "firefox"),
+    ]
+    found: list[tuple[str, str]] = []
+    for name, paths, cmd in specs:
+        exe = next((p for p in paths if os.path.exists(p)), None) or shutil.which(cmd)
+        if exe:
+            found.append((name, exe))
+    return found
+
+
+def open_url_in_browser(url: str, preferred_exe: str | None = None) -> bool:
+    """Open a validated http/https URL in the user's approved browser (no shell=True)."""
+    import subprocess
+    import webbrowser
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise InputBlockedError("Only validated http/https URLs may be opened.")
+    if preferred_exe and os.path.exists(preferred_exe):
+        subprocess.Popen([preferred_exe, url], close_fds=True)
+        return True
+    return bool(webbrowser.open(url, new=2))
+
+
 class WindowsDesktopAdapter(DesktopAdapter):
     """Native Windows desktop adapter operating at normal user privileges."""
 
@@ -377,6 +432,8 @@ class WindowsDesktopAdapter(DesktopAdapter):
                 return True
 
             proc_name = "PracticeWindow" if is_practice else _get_process_image_name(pid)
+            if not is_practice and proc_name.lower() in _IGNORED_PROCESS_NAMES:
+                return True
             results.append(
                 WindowInfo(
                     handle=int(hwnd),
@@ -498,6 +555,25 @@ class WindowsDesktopAdapter(DesktopAdapter):
             except Exception:
                 pass
 
+        if is_blank_or_uniform_image(img):
+            # GPU-accelerated browsers (Chrome/Edge/Brave) often return blank from PrintWindow.
+            # Safe fallback: ONLY if this exact non-elevated target window is foregrounded,
+            # grab strictly its client rectangle (never full desktop, never other windows).
+            if self.get_foreground_handle() == hwnd and not self.is_window_elevated(hwnd):
+                try:
+                    from PIL import ImageGrab
+
+                    bbox = (
+                        geom.client_origin_x,
+                        geom.client_origin_y,
+                        geom.client_origin_x + geom.client_width_logical,
+                        geom.client_origin_y + geom.client_height_logical,
+                    )
+                    grab = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+                    if not is_blank_or_uniform_image(grab):
+                        img = grab
+                except Exception:
+                    pass
         if is_blank_or_uniform_image(img):
             raise CaptureError(
                 "Captured frame is blank or uniform (window may be obscured, hardware-protected, or minimized)."

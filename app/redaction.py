@@ -56,6 +56,11 @@ def sanitize_action_payload(action: PlannedAction) -> dict[str, object]:
         payload["text"] = f"[REDACTED text, {len(action.text)} chars]"
     if action.key is not None:
         payload["key"] = action.key
+    if action.url is not None:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(action.url)
+        payload["url"] = f"{parsed.scheme}://{parsed.netloc}/[path-redacted]" if parsed.path not in ("", "/") else action.url
     if action.box_w is not None and action.box_h is not None:
         payload["box_w"] = round(action.box_w, 4)
         payload["box_h"] = round(action.box_h, 4)

@@ -23,6 +23,7 @@ ActionType = Literal[
     "press_key",
     "scroll",
     "highlight",
+    "open_url",
     "wait",
     "done",
     "ask_user",
@@ -77,9 +78,29 @@ class PlannedAction(BaseModel):
     y: float | None = None
     text: str | None = None
     key: str | None = None
+    url: str | None = None
     scroll_delta: int | None = None
     box_w: float | None = None
     box_h: float | None = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from urllib.parse import urlparse
+
+        cleaned = value.strip()
+        if len(cleaned) < 8 or len(cleaned) > 500:
+            raise ValueError("URL must be between 8 and 500 characters.")
+        if any(ord(ch) < 32 or ch in (" ", '"', "'", "`", ";", "|", "&", "\n", "\r") for ch in cleaned):
+            raise ValueError("URL contains disallowed characters or whitespace.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError("Only http:// and https:// URLs are permitted.")
+        if not parsed.netloc or "." not in parsed.netloc and parsed.netloc.lower() != "localhost":
+            raise ValueError("URL must include a valid hostname.")
+        return cleaned
 
     @field_validator("x", "y", "box_w", "box_h")
     @classmethod
@@ -154,19 +175,24 @@ class PlannedAction(BaseModel):
                 raise ValueError("press_key requires an allowlisted safe key.")
             if any(v is not None for v in (self.x, self.y, self.text, self.scroll_delta, self.box_w, self.box_h)):
                 raise ValueError("press_key must not include coordinates, text, or scroll_delta.")
+        elif self.action == "open_url":
+            if self.url is None:
+                raise ValueError("open_url requires a validated http/https url.")
+            if any(v is not None for v in (self.x, self.y, self.text, self.key, self.scroll_delta, self.box_w, self.box_h)):
+                raise ValueError("open_url must only include url.")
         elif self.action == "scroll":
             if self.scroll_delta is None:
                 raise ValueError("scroll requires a small signed scroll_delta.")
-            if any(v is not None for v in (self.text, self.key, self.box_w, self.box_h)):
-                raise ValueError("scroll must not include text, key, or box dimensions.")
+            if any(v is not None for v in (self.text, self.key, self.url, self.box_w, self.box_h)):
+                raise ValueError("scroll must not include text, key, url, or box dimensions.")
             if (self.x is None) != (self.y is None):
                 raise ValueError("scroll must provide both x and y, or neither.")
         elif self.action in ("wait", "done", "ask_user"):
             if any(
                 v is not None
-                for v in (self.x, self.y, self.text, self.key, self.scroll_delta, self.box_w, self.box_h)
+                for v in (self.x, self.y, self.text, self.key, self.url, self.scroll_delta, self.box_w, self.box_h)
             ):
-                raise ValueError(f"{self.action} must not include coordinates, text, key, or scroll_delta.")
+                raise ValueError(f"{self.action} must not include coordinates, text, key, url, or scroll_delta.")
         return self
 
 
@@ -186,6 +212,7 @@ class GeminiActionSchema(BaseModel):
     y: float | None = Field(default=None, description="Normalized [0,1] Y coordinate for click/double_click/highlight/scroll.")
     text: str | None = Field(default=None, description="Exact bounded text to enter for type_text.")
     key: str | None = Field(default=None, description="Allowlisted single key for press_key (enter, tab, escape, backspace, space, arrows).")
+    url: str | None = Field(default=None, description="Safe http:// or https:// URL for open_url.")
     scroll_delta: int | None = Field(default=None, description="Small signed integer scroll notches (-10..10).")
     box_w: float | None = Field(default=None, description="Optional normalized [0,1] highlight box width.")
     box_h: float | None = Field(default=None, description="Optional normalized [0,1] highlight box height.")
