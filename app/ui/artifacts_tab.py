@@ -112,7 +112,7 @@ class ArtifactsTab(QWidget):
         self.run_summary = QLabel("Select a run to inspect its sanitized timeline.")
         self.run_summary.setWordWrap(True)
         self.run_summary.setStyleSheet(
-            "background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 6px; padding: 8px; font-size: 12px;"
+            "background: #151924; border: 1px solid #232a3b; border-radius: 8px; padding: 10px; font-size: 12px; color: #e2e8f0;"
         )
         ml.addWidget(self.run_summary)
 
@@ -135,13 +135,13 @@ class ArtifactsTab(QWidget):
         self.before_img_label = QLabel("Before: none saved")
         self.before_img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.before_img_label.setMinimumSize(240, 150)
-        self.before_img_label.setStyleSheet("border: 1px solid #d4d4d8; background: #fafafa; color: #71717a;")
+        self.before_img_label.setStyleSheet("border: 1px solid #232a3b; border-radius: 8px; background: #0f121a; color: #64748b;")
         rl.addWidget(self.before_img_label, 1)
 
         self.after_img_label = QLabel("After: none saved")
         self.after_img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.after_img_label.setMinimumSize(240, 150)
-        self.after_img_label.setStyleSheet("border: 1px solid #d4d4d8; background: #fafafa; color: #71717a;")
+        self.after_img_label.setStyleSheet("border: 1px solid #232a3b; border-radius: 8px; background: #0f121a; color: #64748b;")
         rl.addWidget(self.after_img_label, 1)
         splitter.addWidget(right)
 

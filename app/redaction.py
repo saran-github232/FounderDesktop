@@ -54,6 +54,11 @@ def sanitize_action_payload(action: PlannedAction) -> dict[str, object]:
         payload["y"] = round(action.y, 4)
     if action.text is not None:
         payload["text"] = f"[REDACTED text, {len(action.text)} chars]"
+    if action.key is not None:
+        payload["key"] = action.key
+    if action.box_w is not None and action.box_h is not None:
+        payload["box_w"] = round(action.box_w, 4)
+        payload["box_h"] = round(action.box_h, 4)
     if action.scroll_delta is not None:
         payload["scroll_delta"] = action.scroll_delta
     return payload

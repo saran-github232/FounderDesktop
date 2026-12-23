@@ -22,6 +22,7 @@ class PracticeWindow(QWidget):
         super().__init__()
         self.setWindowTitle("FounderDesktop — Practice Window")
         self.resize(520, 260)
+        self.setStyleSheet("PracticeWindow { background: #121622; }")
         self._saved_text: str = ""
         self._save_count: int = 0
 
@@ -29,44 +30,44 @@ class PracticeWindow(QWidget):
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
 
-        header = QLabel("Local Practice Window")
-        header.setStyleSheet("font-size: 16px; font-weight: 600; color: #18181b;")
+        header = QLabel("Local Practice Lab")
+        header.setStyleSheet("font-size: 16px; font-weight: 700; color: #f1f5f9;")
         layout.addWidget(header)
 
         subtitle = QLabel(
             "Enter text in the blank field below and click Save. All data stays strictly local in memory."
         )
         subtitle.setWordWrap(True)
-        subtitle.setStyleSheet("color: #52525b; font-size: 12px;")
+        subtitle.setStyleSheet("color: #94a3b8; font-size: 12px;")
         layout.addWidget(subtitle)
 
         field_label = QLabel("Practice field")
-        field_label.setStyleSheet("font-weight: 500; color: #27272a;")
+        field_label.setStyleSheet("font-weight: 600; color: #cbd5e1;")
         layout.addWidget(field_label)
 
         row = QHBoxLayout()
         row.setSpacing(10)
         self.text_field = QLineEdit()
         self.text_field.setPlaceholderText("Type greeting here...")
-        self.text_field.setMinimumHeight(36)
+        self.text_field.setMinimumHeight(38)
         self.text_field.setStyleSheet(
-            "QLineEdit { border: 1.5px solid #cbd5e1; border-radius: 6px; padding: 6px 10px; font-size: 13px; background: #ffffff; }"
-            "QLineEdit:focus { border-color: #2563eb; }"
+            "QLineEdit { border: 1.5px solid #313b54; border-radius: 8px; padding: 6px 10px; font-size: 13px; background: #0f121a; color: #f1f5f9; }"
+            "QLineEdit:focus { border-color: #6366f1; }"
         )
         row.addWidget(self.text_field, 1)
 
         self.save_button = QPushButton("Save")
-        self.save_button.setMinimumSize(96, 36)
+        self.save_button.setMinimumSize(96, 38)
         self.save_button.setStyleSheet(
-            "QPushButton { background: #1d4ed8; color: #ffffff; border: none; border-radius: 6px; font-weight: 600; }"
-            "QPushButton:hover { background: #1e40af; }"
+            "QPushButton { background: #6366f1; color: #ffffff; border: none; border-radius: 8px; font-weight: 600; }"
+            "QPushButton:hover { background: #4f46e5; }"
         )
         self.save_button.clicked.connect(self._on_save)
         row.addWidget(self.save_button)
         layout.addLayout(row)
 
         self.status_label = QLabel("Status: Not saved yet.")
-        self.status_label.setStyleSheet("color: #52525b; font-size: 12px; padding-top: 4px;")
+        self.status_label.setStyleSheet("color: #94a3b8; font-size: 12px; padding-top: 4px;")
         layout.addWidget(self.status_label)
 
         btn_row = QHBoxLayout()
@@ -82,14 +83,14 @@ class PracticeWindow(QWidget):
         self._save_count += 1
         preview = self._saved_text if self._saved_text else "(empty)"
         self.status_label.setText(f"Status: Saved #{self._save_count} — {preview}")
-        self.status_label.setStyleSheet("color: #15803d; font-size: 12px; font-weight: 500; padding-top: 4px;")
+        self.status_label.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: 600; padding-top: 4px;")
 
     def reset(self) -> None:
         self.text_field.clear()
         self._saved_text = ""
         self._save_count = 0
         self.status_label.setText("Status: Not saved yet.")
-        self.status_label.setStyleSheet("color: #52525b; font-size: 12px; padding-top: 4px;")
+        self.status_label.setStyleSheet("color: #94a3b8; font-size: 12px; padding-top: 4px;")
 
     def snapshot(self) -> PracticeSnapshot:
         return PracticeSnapshot(

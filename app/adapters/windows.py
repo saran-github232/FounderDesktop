@@ -74,6 +74,23 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 VK_F12 = 0x7B
+VK_ESCAPE = 0x1B
+
+_SAFE_VK_MAP = {
+    "enter": 0x0D,
+    "tab": 0x09,
+    "escape": 0x1B,
+    "backspace": 0x08,
+    "space": 0x20,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+}
 
 _ULONG_PTR = ctypes.c_size_t
 
@@ -538,6 +555,30 @@ class WindowsDesktopAdapter(DesktopAdapter):
         up = _INPUT(type=INPUT_MOUSE)
         up.union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP)
         self._send_inputs([move, down, up])
+
+    def double_click_screen(self, x: int, y: int) -> None:
+        self.click_screen(x, y)
+        time.sleep(0.05)
+        self.click_screen(x, y)
+
+    def press_safe_key(self, key: str) -> None:
+        vk = _SAFE_VK_MAP.get(key.strip().lower())
+        if vk is None:
+            raise InputBlockedError(f"Key '{key}' is not in the safe navigation allowlist.")
+        down = _INPUT(type=INPUT_KEYBOARD)
+        down.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0)
+        up = _INPUT(type=INPUT_KEYBOARD)
+        up.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP)
+        self._send_inputs([down, up])
+
+    def get_cursor_position(self) -> tuple[int, int] | None:
+        try:
+            pt = wt.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return int(pt.x), int(pt.y)
+        except Exception:
+            pass
+        return None
 
     def type_unicode_text(self, text: str) -> None:
         events: list[_INPUT] = []

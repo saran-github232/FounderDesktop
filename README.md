@@ -1,8 +1,22 @@
 # FounderDesktop
 
-A local, visible, **Gemini-only** computer-use assistant for Windows (tested) and macOS (untested until run on native macOS hardware).
+A local, visible, **Gemini-only** Skydive-style desktop computer-use assistant for Windows (tested) and macOS (untested until run on native macOS hardware).
 
-> **Exclusive Provider Rule**: This application uses the official **Google Gen AI Python SDK (`google-genai`)** and Gemini models exclusively for screen understanding, single-step planning, and visual verification. Automatic provider switching is disabled. If Gemini is unavailable or unconfigured, AI work pauses and never substitutes another model.
+> **Exclusive Provider Rule**: This application uses the official **Google Gen AI Python SDK (`google-genai`)** and Gemini models exclusively for screen understanding, step planning, visual verification, and optional Live API streaming (`v1beta`). Automatic provider switching is disabled. If Gemini is unavailable or unconfigured, AI work pauses and never substitutes another model.
+
+## Skydive-Inspired Capabilities (Clean-Room, Gemini-Powered)
+- **Modern Dark Studio UI**: Obsidian navigation rail (`Command Studio`, `Permissions & Gemini`, `Artifacts`), hero natural-language command bar, quick-action chips, live step timeline, and target window monitor.
+- **4 Operating Modes**:
+  - **Preview**: Read-only client capture and masking (default on startup).
+  - **Guide (Overlay)**: Projects a transparent, click-through **on-screen annotation overlay** highlighting UI elements without sending any mouse/keyboard input.
+  - **Approve**: Strict single-action approval binding (`Approve Once` / `Reject` / `Cancel`).
+  - **Auto**: Rapid multi-step command loop across ordinary safe apps with real-time overlay, policy enforcement, and human-priority takeover detection.
+- **Floating Command HUD**: Compact draggable always-on-top pill bar with status dot, quick command input, `Pause`, and `STOP`.
+- **Human Priority Safety**:
+  - **Cursor takeover detection**: Moving your mouse (`>28px`) immediately pauses autonomous control.
+  - **Double-press `Esc`** (within `0.65s`) + global **`Ctrl+Shift+F12`** hotkey + visible **`STOP`** button.
+- **Live Feed & Gemini Live API Foundation**: 1 FPS client-only window preview toggle + `GeminiLiveBridge` (`google-genai` `v1beta` bidirectional readiness check).
+- **Expanded Safe Actions**: `click`, `double_click`, `type_text`, allowlisted single navigation `press_key`, `scroll`, `highlight`, `wait`, `done`, `ask_user`.
 
 ## Architecture
 

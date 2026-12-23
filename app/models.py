@@ -1,4 +1,8 @@
-"""Strict Pydantic models and response contracts for Gemini planning and verification."""
+"""Strict Pydantic models and response contracts for Gemini planning and verification.
+
+Supports both classic safe actions and Skydive-style collaboration primitives
+(`highlight`, `double_click`, allowlisted `press_key`).
+"""
 
 from __future__ import annotations
 
@@ -12,10 +16,48 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.config import MAX_SCROLL_DELTA, MAX_TYPE_TEXT_LENGTH
 
-ActionType = Literal["click", "type_text", "scroll", "wait", "done", "ask_user"]
+ActionType = Literal[
+    "click",
+    "double_click",
+    "type_text",
+    "press_key",
+    "scroll",
+    "highlight",
+    "wait",
+    "done",
+    "ask_user",
+]
+OperatingMode = Literal["preview", "guide", "approve", "auto"]
 VerificationStatus = Literal["passed", "failed", "uncertain"]
-ApprovalDecision = Literal["approved_once", "rejected", "cancelled", "blocked", "expired", "invalidated", "none"]
+ApprovalDecision = Literal[
+    "approved_once",
+    "auto_approved",
+    "guided_only",
+    "rejected",
+    "cancelled",
+    "blocked",
+    "expired",
+    "invalidated",
+    "none",
+]
 PermissionState = Literal["granted", "denied", "unavailable", "preview_only", "error"]
+
+# Safe, allowlisted single navigation keys (no OS/shell combos like Alt+F4 or Win+R)
+ALLOWED_SAFE_KEYS = frozenset({
+    "enter",
+    "tab",
+    "escape",
+    "backspace",
+    "space",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+})
 
 
 def utc_now_iso() -> str:
@@ -34,18 +76,33 @@ class PlannedAction(BaseModel):
     x: float | None = None
     y: float | None = None
     text: str | None = None
+    key: str | None = None
     scroll_delta: int | None = None
+    box_w: float | None = None
+    box_h: float | None = None
 
-    @field_validator("x", "y")
+    @field_validator("x", "y", "box_w", "box_h")
     @classmethod
     def validate_coord(cls, value: float | None) -> float | None:
         if value is None:
             return None
         if not math.isfinite(value):
-            raise ValueError("Coordinates must be finite numbers.")
+            raise ValueError("Coordinates and sizes must be finite numbers.")
         if value < 0.0 or value > 1.0:
-            raise ValueError("Coordinates must be within [0.0, 1.0].")
+            raise ValueError("Coordinates and sizes must be within [0.0, 1.0].")
         return float(value)
+
+    @field_validator("key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if normalized not in ALLOWED_SAFE_KEYS:
+            raise ValueError(
+                f"Disallowed key '{value}'. Allowed safe keys: {', '.join(sorted(ALLOWED_SAFE_KEYS))}."
+            )
+        return normalized
 
     @field_validator("scroll_delta")
     @classmethod
@@ -77,46 +134,58 @@ class PlannedAction(BaseModel):
 
     @model_validator(mode="after")
     def validate_action_fields(self) -> "PlannedAction":
-        if self.action == "click":
+        if self.action in ("click", "double_click"):
             if self.x is None or self.y is None:
-                raise ValueError("click requires both x and y in [0.0, 1.0].")
-            if self.text is not None or self.scroll_delta is not None:
-                raise ValueError("click must not include text or scroll_delta.")
+                raise ValueError(f"{self.action} requires both x and y in [0.0, 1.0].")
+            if any(v is not None for v in (self.text, self.scroll_delta, self.key, self.box_w, self.box_h)):
+                raise ValueError(f"{self.action} must not include text, key, scroll_delta, or box dimensions.")
+        elif self.action == "highlight":
+            if self.x is None or self.y is None:
+                raise ValueError("highlight requires x and y in [0.0, 1.0].")
+            if any(v is not None for v in (self.text, self.scroll_delta, self.key)):
+                raise ValueError("highlight must not include text, key, or scroll_delta.")
         elif self.action == "type_text":
             if self.text is None:
                 raise ValueError("type_text requires bounded text.")
-            if self.x is not None or self.y is not None or self.scroll_delta is not None:
-                raise ValueError("type_text must not include x, y, or scroll_delta.")
+            if any(v is not None for v in (self.x, self.y, self.scroll_delta, self.key, self.box_w, self.box_h)):
+                raise ValueError("type_text must not include coordinates, key, or scroll_delta.")
+        elif self.action == "press_key":
+            if self.key is None:
+                raise ValueError("press_key requires an allowlisted safe key.")
+            if any(v is not None for v in (self.x, self.y, self.text, self.scroll_delta, self.box_w, self.box_h)):
+                raise ValueError("press_key must not include coordinates, text, or scroll_delta.")
         elif self.action == "scroll":
             if self.scroll_delta is None:
                 raise ValueError("scroll requires a small signed scroll_delta.")
-            if self.text is not None:
-                raise ValueError("scroll must not include text.")
+            if any(v is not None for v in (self.text, self.key, self.box_w, self.box_h)):
+                raise ValueError("scroll must not include text, key, or box dimensions.")
             if (self.x is None) != (self.y is None):
                 raise ValueError("scroll must provide both x and y, or neither.")
         elif self.action in ("wait", "done", "ask_user"):
-            if any(v is not None for v in (self.x, self.y, self.text, self.scroll_delta)):
-                raise ValueError(f"{self.action} must not include x, y, text, or scroll_delta.")
+            if any(
+                v is not None
+                for v in (self.x, self.y, self.text, self.key, self.scroll_delta, self.box_w, self.box_h)
+            ):
+                raise ValueError(f"{self.action} must not include coordinates, text, key, or scroll_delta.")
         return self
 
 
 class GeminiActionSchema(BaseModel):
-    """JSON schema helper sent to Gemini for structured output.
-
-    Uses explicit flat fields compatible with Google Gen AI response_schema
-    and then validated strictly through PlannedAction.
-    """
+    """JSON schema helper sent to Gemini for structured output."""
 
     model_config = ConfigDict(extra="forbid")
 
     action: ActionType
-    target: str = Field(description="Short name of the visible UI element to act on.")
+    target: str = Field(description="Short name of the visible UI element to act on or highlight.")
     expected_change: str = Field(description="Visible change expected after this single step.")
     reason: str = Field(description="Short user-facing rationale for this step.")
-    x: float | None = Field(default=None, description="Normalized [0,1] X coordinate for click/scroll.")
-    y: float | None = Field(default=None, description="Normalized [0,1] Y coordinate for click/scroll.")
+    x: float | None = Field(default=None, description="Normalized [0,1] X coordinate for click/double_click/highlight/scroll.")
+    y: float | None = Field(default=None, description="Normalized [0,1] Y coordinate for click/double_click/highlight/scroll.")
     text: str | None = Field(default=None, description="Exact bounded text to enter for type_text.")
+    key: str | None = Field(default=None, description="Allowlisted single key for press_key (enter, tab, escape, backspace, space, arrows).")
     scroll_delta: int | None = Field(default=None, description="Small signed integer scroll notches (-10..10).")
+    box_w: float | None = Field(default=None, description="Optional normalized [0,1] highlight box width.")
+    box_h: float | None = Field(default=None, description="Optional normalized [0,1] highlight box height.")
 
 
 class VerificationResponse(BaseModel):
@@ -139,10 +208,7 @@ class ProbeSchema(BaseModel):
 
 
 def parse_planned_action(raw: str | dict[str, Any]) -> PlannedAction:
-    """Parse and strictly validate a single PlannedAction JSON payload.
-
-    Rejects arrays (multiple actions), non-objects, unknown fields, and invalid bounds.
-    """
+    """Parse and strictly validate a single PlannedAction JSON payload."""
     if isinstance(raw, str):
         try:
             data = json.loads(raw)
@@ -156,7 +222,6 @@ def parse_planned_action(raw: str | dict[str, Any]) -> PlannedAction:
     if not isinstance(data, dict):
         raise ValueError("Expected a single JSON object matching the action contract.")
 
-    # Reject multi-action wrapper keys explicitly
     for forbidden_key in ("actions", "steps", "commands", "plan", "batch"):
         if forbidden_key in data:
             raise ValueError(f"Multi-action or command key '{forbidden_key}' is rejected.")
@@ -221,7 +286,6 @@ class CapturedFrame:
     frame_hash: str
     captured_at: float
     geometry: CaptureGeometry
-    # PIL Image object stored as Any to keep models lightweight for imports
     image: Any
     is_synthetic: bool = False
 

@@ -26,11 +26,11 @@ from app.gemini_client import GeminiAssistantClient, GeminiUnavailableError, Mod
 from app.models import PermissionStatus
 
 _BADGE_COLORS = {
-    "granted": ("#dcfce7", "#166534", "READY"),
-    "denied": ("#fee2e2", "#991b1b", "DENIED"),
-    "unavailable": ("#fef3c7", "#92400e", "UNAVAILABLE"),
-    "preview_only": ("#fef3c7", "#92400e", "PREVIEW ONLY"),
-    "error": ("#fee2e2", "#991b1b", "ERROR"),
+    "granted": ("rgba(34, 197, 94, 0.16)", "#4ade80", "READY"),
+    "denied": ("rgba(239, 68, 68, 0.18)", "#f87171", "DENIED"),
+    "unavailable": ("rgba(245, 158, 11, 0.16)", "#fbbf24", "UNAVAILABLE"),
+    "preview_only": ("rgba(245, 158, 11, 0.16)", "#fbbf24", "PREVIEW ONLY"),
+    "error": ("rgba(239, 68, 68, 0.18)", "#f87171", "ERROR"),
 }
 
 
@@ -46,7 +46,7 @@ class _PermissionCard(QFrame):
         super().__init__()
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setStyleSheet(
-            "_PermissionCard { background: #ffffff; border: 1px solid #e4e4e7; border-radius: 8px; }"
+            "_PermissionCard { background: #151924; border: 1px solid #232a3b; border-radius: 10px; }"
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
@@ -54,25 +54,25 @@ class _PermissionCard(QFrame):
 
         top = QHBoxLayout()
         title = QLabel(status.name)
-        title.setStyleSheet("font-weight: 600; font-size: 13px; color: #18181b;")
+        title.setStyleSheet("font-weight: 600; font-size: 13px; color: #f1f5f9;")
         top.addWidget(title, 1)
 
-        bg, fg, label = _BADGE_COLORS.get(status.state, ("#e4e4e7", "#27272a", status.state.upper()))
+        bg, fg, label = _BADGE_COLORS.get(status.state, ("#232a3b", "#cbd5e1", status.state.upper()))
         self.badge = QLabel(label)
         self.badge.setStyleSheet(
-            f"background: {bg}; color: {fg}; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;"
+            f"background: {bg}; color: {fg}; padding: 3px 9px; border-radius: 5px; font-size: 10px; font-weight: 700;"
         )
         top.addWidget(self.badge)
         layout.addLayout(top)
 
         self.detail = QLabel(status.detail)
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet("color: #3f3f46; font-size: 12px;")
+        self.detail.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         layout.addWidget(self.detail)
 
         why = QLabel(f"Why needed: {status.why_needed}")
         why.setWordWrap(True)
-        why.setStyleSheet("color: #71717a; font-size: 11px;")
+        why.setStyleSheet("color: #64748b; font-size: 11px;")
         layout.addWidget(why)
 
         btn_row = QHBoxLayout()
@@ -125,11 +125,11 @@ class PermissionsTab(QWidget):
 
         # Header banner
         banner = QFrame()
-        banner.setStyleSheet("background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 8px;")
+        banner.setStyleSheet("background: #151924; border: 1px solid #232a3b; border-radius: 10px;")
         bl = QHBoxLayout(banner)
         bl.setContentsMargins(14, 10, 14, 10)
         self.mode_label = QLabel("Mode: PREVIEW ONLY (input disabled by default)")
-        self.mode_label.setStyleSheet("font-weight: 600; color: #92400e;")
+        self.mode_label.setStyleSheet("font-weight: 600; color: #fbbf24;")
         bl.addWidget(self.mode_label, 1)
 
         self.enable_input_cb = QCheckBox("Enable single-action approved input")
@@ -184,7 +184,7 @@ class PermissionsTab(QWidget):
         info = self._credentials.inspect_backend()
         self.vault_info_label = QLabel(f"Credential backend: {info.backend_name} — {info.detail}")
         self.vault_info_label.setWordWrap(True)
-        self.vault_info_label.setStyleSheet("color: #52525b; font-size: 11px;")
+        self.vault_info_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
         gl.addWidget(self.vault_info_label)
         outer.addWidget(gbox)
 
@@ -228,11 +228,11 @@ class PermissionsTab(QWidget):
                 self.enable_input_cb.blockSignals(False)
                 self.input_mode_changed.emit(False)
                 return
-            self.mode_label.setText("Mode: ARMED (each action still requires single-use approval)")
-            self.mode_label.setStyleSheet("font-weight: 600; color: #166534;")
+            self.mode_label.setText("Mode: ARMED (single-action approval or Autonomous safe loop)")
+            self.mode_label.setStyleSheet("font-weight: 600; color: #4ade80;")
         else:
             self.mode_label.setText("Mode: PREVIEW ONLY (input disabled)")
-            self.mode_label.setStyleSheet("font-weight: 600; color: #92400e;")
+            self.mode_label.setStyleSheet("font-weight: 600; color: #fbbf24;")
         self.input_mode_changed.emit(checked)
 
     def _save_key(self) -> None:

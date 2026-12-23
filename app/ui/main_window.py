@@ -1,20 +1,20 @@
-"""Main controller window: visible task, window picker, preview/mask/crop, consent, approval, Pause/Stop."""
+"""Main studio window for FounderDesktop (Skydive-style, Gemini-only desktop assistant)."""
 
 from __future__ import annotations
 
 import json
-import threading
+import time
 from typing import Callable
 
 from PIL import Image
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -23,26 +23,36 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.adapters import create_platform_adapter
-from app.adapters.base import CaptureError, DesktopAdapter, InputBlockedError, create_sample_preview_image
+from app.adapters.base import (
+    CaptureError,
+    DesktopAdapter,
+    InputBlockedError,
+    create_sample_preview_image,
+    crop_norm_to_screen_point,
+)
 from app.approvals import ApprovalToken
 from app.artifacts import ArtifactStore
 from app.config import APP_NAME, DEFAULT_HOTKEY_LABEL, GEMINI_API_DESTINATION
 from app.controller import RunController
 from app.credentials import CredentialStore
 from app.gemini_client import GeminiAssistantClient, GeminiUnavailableError
-from app.models import CapturedFrame, CropRect, PlannedAction, StepRecord, WindowInfo
+from app.live_session import GeminiLiveBridge
+from app.models import CapturedFrame, CropRect, OperatingMode, PlannedAction, WindowInfo
 from app.redaction import apply_crop_and_masks, redact_secrets
 from app.ui.artifacts_tab import ArtifactsTab
+from app.ui.floating_hud import FloatingCommandHUD
 from app.ui.image_canvas import ImagePreviewCanvas, pil_to_qpixmap
+from app.ui.overlay_window import ScreenAnnotationOverlay
 from app.ui.permissions_tab import PermissionsTab
 from app.ui.practice_window import PracticeWindow
+from app.ui.theme import GLOBAL_STYLESHEET
 
 
 class _TaskWorker(QThread):
@@ -57,8 +67,7 @@ class _TaskWorker(QThread):
 
     def run(self) -> None:
         try:
-            res = self._fn()
-            self.finished_ok.emit(res)
+            self.finished_ok.emit(self._fn())
         except Exception as exc:
             self.failed.emit(redact_secrets(str(exc)))
 
@@ -77,50 +86,65 @@ class OutgoingConsentDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Consent Before Sending to Gemini")
-        self.resize(620, 500)
+        self.resize(640, 520)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
 
         info = QLabel(
             f"<b>Destination:</b> {destination}<br>"
             f"<b>Gemini Model:</b> <code>{model_id}</code><br>"
             f"<b>Task:</b> {task}<br>"
-            "<i>Only this locally cropped &amp; masked image will be sent. "
-            "No raw desktop image is ever uploaded.</i>"
+            "<span style='color:#94a3b8;'>Only this locally cropped &amp; masked image will be sent. "
+            "No raw desktop image is ever uploaded.</span>"
         )
         info.setWordWrap(True)
-        info.setStyleSheet("background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 6px; padding: 10px;")
+        info.setStyleSheet(
+            "background: #151924; border: 1px solid #232a3b; border-radius: 10px; padding: 12px;"
+        )
         layout.addWidget(info)
 
         img_label = QLabel()
         img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pix = pil_to_qpixmap(image).scaled(560, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        img_label.setStyleSheet("background: #0d1018; border: 1px solid #232a3b; border-radius: 8px;")
+        pix = pil_to_qpixmap(image).scaled(
+            580, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
         img_label.setPixmap(pix)
         layout.addWidget(img_label, 1)
 
         buttons = QDialogButtonBox()
         send_btn = buttons.addButton("Send This Image to Gemini", QDialogButtonBox.ButtonRole.AcceptRole)
+        send_btn.setObjectName("PrimaryBtn")
         buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
-        send_btn.setStyleSheet("background: #1d4ed8; color: white; padding: 6px 14px; border-radius: 5px;")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
 
 class MainWindow(QMainWindow):
-    """Primary visible control window for FounderDesktop."""
+    """Primary Skydive-style desktop studio window for FounderDesktop."""
 
     _hotkey_triggered_signal = Signal()
 
     def __init__(self, *, adapter: DesktopAdapter | None = None, headless_smoke: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} — Gemini-Only Computer-Use Assistant")
-        self.resize(1180, 780)
-        self._apply_theme()
+        self.setWindowTitle(f"{APP_NAME} — Gemini-Only Desktop Assistant")
+        self.resize(1300, 820)
+        self.setStyleSheet(GLOBAL_STYLESHEET)
 
         self.practice_window = PracticeWindow()
+        self.overlay = ScreenAnnotationOverlay()
+        self.hud = FloatingCommandHUD()
+        self.hud.command_submitted.connect(self._on_hud_command)
+        self.hud.pause_clicked.connect(self._on_pause)
+        self.hud.stop_clicked.connect(self._on_emergency_stop)
+        self.hud.expand_clicked.connect(self._restore_from_hud)
+
         self.adapter: DesktopAdapter = adapter or create_platform_adapter()
         self.credentials = CredentialStore()
         self.gemini = GeminiAssistantClient()
+        self.live_bridge = GeminiLiveBridge()
         self.artifacts = ArtifactStore()
         self.artifacts.cleanup_expired()
 
@@ -142,11 +166,25 @@ class MainWindow(QMainWindow):
         self._pending_action: PlannedAction | None = None
         self._hotkey_ok = False
         self._hotkey_msg = "Not registered yet."
+        self._auto_loop_active = False
+        self._mode: OperatingMode = "preview"
 
         self._hotkey_triggered_signal.connect(self._on_emergency_stop)
 
-        # Register own window handle as excluded; practice window as allowed target
+        # Live preview stream timer (1 FPS client-only preview when toggled on)
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(1000)
+        self._live_timer.timeout.connect(self._poll_live_frame)
+
+        # Auto loop continuation timer
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.timeout.connect(self._auto_next_step)
+
+        # Exclude our own controller, overlay, and HUD windows from capture
         self.adapter.register_excluded_handle(int(self.winId()))
+        self.adapter.register_excluded_handle(self.overlay.window_handle())
+        self.adapter.register_excluded_handle(self.hud.window_handle())
         self.adapter.register_practice_handle(self.practice_window.window_handle())
 
         if not headless_smoke:
@@ -158,80 +196,29 @@ class MainWindow(QMainWindow):
             self._hotkey_msg = "Smoke test mode."
 
         self._build_ui()
+        self._set_mode("preview")
         self.refresh_windows()
         self._load_sample_preview()
 
-    def _apply_theme(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow { background: #f8f9fb; }
-            QGroupBox {
-                font-weight: 600;
-                border: 1px solid #e4e4e7;
-                border-radius: 8px;
-                margin-top: 10px;
-                padding-top: 10px;
-                background: #ffffff;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 12px;
-                padding: 0 4px;
-                color: #27272a;
-            }
-            QPushButton {
-                padding: 6px 12px;
-                border-radius: 6px;
-                border: 1px solid #d4d4d8;
-                background: #ffffff;
-                color: #18181b;
-            }
-            QPushButton:hover { background: #f4f4f5; }
-            QPushButton:disabled { color: #a1a1aa; background: #fafafa; }
-            """
-        )
-
+    # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
         central = QWidget()
-        root = QVBoxLayout(central)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Top safety bar (always visible across tabs)
-        topbar = QFrame()
-        topbar.setStyleSheet("background: #ffffff; border: 1px solid #e4e4e7; border-radius: 8px;")
-        tbl = QHBoxLayout(topbar)
-        tbl.setContentsMargins(12, 8, 12, 8)
-        title = QLabel(f"<b>{APP_NAME}</b>  <span style='color:#71717a;'>| Gemini-only ({self.adapter.platform_name()})</span>")
-        tbl.addWidget(title)
+        # Left Navigation Rail
+        outer.addWidget(self._build_nav_rail())
 
-        self.mode_pill = QLabel("PREVIEW MODE")
-        self.mode_pill.setStyleSheet(
-            "background: #fef3c7; color: #92400e; padding: 3px 10px; border-radius: 4px; font-weight: 600; font-size: 11px;"
-        )
-        tbl.addWidget(self.mode_pill)
-        tbl.addStretch(1)
+        # Right main column: Top bar + stacked pages + status bar
+        right_col = QWidget()
+        rl = QVBoxLayout(right_col)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addWidget(self._build_top_bar())
 
-        practice_btn = QPushButton("Open Practice Window")
-        practice_btn.clicked.connect(self._show_practice_window)
-        tbl.addWidget(practice_btn)
-
-        self.pause_btn = QPushButton("Pause")
-        self.pause_btn.clicked.connect(self._on_pause)
-        tbl.addWidget(self.pause_btn)
-
-        self.stop_btn = QPushButton(f"STOP ({DEFAULT_HOTKEY_LABEL})")
-        self.stop_btn.setStyleSheet(
-            "QPushButton { background: #dc2626; color: #ffffff; border: none; font-weight: 700; padding: 6px 14px; }"
-            "QPushButton:hover { background: #b91c1c; }"
-        )
-        self.stop_btn.clicked.connect(self._on_emergency_stop)
-        tbl.addWidget(self.stop_btn)
-        root.addWidget(topbar)
-
-        # Tabs
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_control_tab(), "Control")
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_command_studio())
 
         self.permissions_tab = PermissionsTab(
             adapter=self.adapter,
@@ -241,117 +228,258 @@ class MainWindow(QMainWindow):
             get_hotkey_status=lambda: (self._hotkey_ok, self._hotkey_msg),
         )
         self.permissions_tab.input_mode_changed.connect(self._on_input_mode_changed)
+        self.permissions_tab.gemini_model_changed.connect(self._on_model_updated)
         self.permissions_tab.request_hotkey_test.connect(self._test_hotkey)
         self.permissions_tab.request_sample_preview.connect(self._load_sample_preview)
         self.permissions_tab.status_message.connect(self._set_status)
-        self.tabs.addTab(self.permissions_tab, "Permissions & Gemini")
+        self.stack.addWidget(self.permissions_tab)
 
         self.artifacts_tab = ArtifactsTab(self.artifacts)
-        self.tabs.addTab(self.artifacts_tab, "Artifacts")
-        root.addWidget(self.tabs, 1)
+        self.stack.addWidget(self.artifacts_tab)
+
+        rl.addWidget(self.stack, 1)
+        outer.addWidget(right_col, 1)
 
         self.setCentralWidget(central)
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self._set_status("Started in preview mode. Input is disabled until you enable it in Permissions & Gemini.")
+        self._switch_page(0)
+        self._set_status(
+            "Preview mode active. Choose a window, configure Gemini in Permissions, or switch mode above."
+        )
 
-    def _build_control_tab(self) -> QWidget:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(6, 6, 6, 6)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+    def _build_nav_rail(self) -> QFrame:
+        rail = QFrame()
+        rail.setObjectName("NavRail")
+        rail.setFixedWidth(216)
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(14, 18, 14, 14)
+        layout.setSpacing(6)
 
-        # Left column: Preview + Crop/Mask controls
-        left = QWidget()
-        ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(8)
+        brand = QLabel("◈  FounderDesktop")
+        brand.setStyleSheet("font-size: 16px; font-weight: 700; color: #f8fafc;")
+        layout.addWidget(brand)
 
-        picker_row = QHBoxLayout()
-        picker_row.addWidget(QLabel("Target window:"))
+        sub = QLabel(f"Gemini-Only · {self.adapter.platform_name()}")
+        sub.setStyleSheet("font-size: 11px; color: #64748b; padding-bottom: 12px;")
+        layout.addWidget(sub)
+
+        self._nav_buttons: list[QPushButton] = []
+        for idx, text in enumerate(("⌘  Command Studio", "◈  Permissions & Gemini", "◫  Artifacts")):
+            btn = QPushButton(text)
+            btn.setObjectName("NavBtn")
+            btn.clicked.connect(lambda _checked=False, i=idx: self._switch_page(i))
+            layout.addWidget(btn)
+            self._nav_buttons.append(btn)
+
+        layout.addSpacing(12)
+        sec_lbl = QLabel("TOOLS")
+        sec_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #475569; padding-left: 8px;")
+        layout.addWidget(sec_lbl)
+
+        practice_btn = QPushButton("◱  Open Practice Lab")
+        practice_btn.setObjectName("NavBtn")
+        practice_btn.clicked.connect(self._show_practice_window)
+        layout.addWidget(practice_btn)
+
+        hud_btn = QPushButton("⬒  Floating HUD")
+        hud_btn.setObjectName("NavBtn")
+        hud_btn.clicked.connect(self._toggle_hud)
+        layout.addWidget(hud_btn)
+
+        layout.addStretch(1)
+
+        # Safety card in sidebar footer
+        safe = QFrame()
+        safe.setObjectName("SubCard")
+        sl = QVBoxLayout(safe)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(4)
+        st = QLabel("HUMAN PRIORITY")
+        st.setStyleSheet("font-size: 10px; font-weight: 700; color: #22d3ee;")
+        sd = QLabel(f"• Move mouse to pause\n• 2× Esc or {DEFAULT_HOTKEY_LABEL}\n• Zero provider switching")
+        sd.setStyleSheet("font-size: 11px; color: #94a3b8; line-height: 1.4;")
+        sl.addWidget(st)
+        sl.addWidget(sd)
+        layout.addWidget(safe)
+        return rail
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("TopBar")
+        bar.setFixedHeight(58)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(18, 8, 18, 8)
+        layout.setSpacing(10)
+
+        self.mode_pill = QLabel("● PREVIEW MODE")
+        self.mode_pill.setStyleSheet(
+            "background: rgba(245,158,11,0.14); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35);"
+            "padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 11px;"
+        )
+        layout.addWidget(self.mode_pill)
+
+        self.model_chip = QLabel("Model: not selected")
+        self.model_chip.setStyleSheet(
+            "background: #1c2231; color: #94a3b8; border: 1px solid #232a3b;"
+            "padding: 4px 10px; border-radius: 6px; font-size: 11px;"
+        )
+        layout.addWidget(self.model_chip)
+
+        layout.addStretch(1)
+
+        # Segmented operating mode switcher (Skydive-style)
+        mode_wrap = QFrame()
+        mode_wrap.setStyleSheet(
+            "background: #0f121a; border: 1px solid #232a3b; border-radius: 8px;"
+        )
+        ml = QHBoxLayout(mode_wrap)
+        ml.setContentsMargins(3, 3, 3, 3)
+        ml.setSpacing(2)
+        self._mode_buttons: dict[OperatingMode, QPushButton] = {}
+        for m_key, m_label in (
+            ("preview", "Preview"),
+            ("guide", "Guide"),
+            ("approve", "Approve"),
+            ("auto", "Auto"),
+        ):
+            btn = QPushButton(m_label)
+            btn.setObjectName("ModeBtn")
+            btn.clicked.connect(lambda _c=False, k=m_key: self._set_mode(k))  # type: ignore[arg-type]
+            ml.addWidget(btn)
+            self._mode_buttons[m_key] = btn  # type: ignore[index]
+        layout.addWidget(mode_wrap)
+
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.clicked.connect(self._on_pause)
+        layout.addWidget(self.pause_btn)
+
+        self.stop_btn = QPushButton("STOP  2×Esc")
+        self.stop_btn.setObjectName("StopBtn")
+        self.stop_btn.clicked.connect(self._on_emergency_stop)
+        layout.addWidget(self.stop_btn)
+        return bar
+
+    def _build_command_studio(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        # Hero Command Bar Card
+        cmd_card = QFrame()
+        cmd_card.setObjectName("Card")
+        cl = QVBoxLayout(cmd_card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        hdr = QLabel("What should FounderDesktop do on your screen?")
+        hdr.setStyleSheet("font-size: 14px; font-weight: 600; color: #f1f5f9;")
+        top_row.addWidget(hdr, 1)
+
+        top_row.addWidget(QLabel("Target:"))
         self.window_combo = QComboBox()
+        self.window_combo.setMinimumWidth(220)
         self.window_combo.currentIndexChanged.connect(self._on_window_selected)
-        picker_row.addWidget(self.window_combo, 1)
+        top_row.addWidget(self.window_combo)
 
         refresh_win_btn = QPushButton("Refresh")
         refresh_win_btn.clicked.connect(self.refresh_windows)
-        picker_row.addWidget(refresh_win_btn)
+        top_row.addWidget(refresh_win_btn)
 
-        capture_btn = QPushButton("Capture Preview")
-        capture_btn.clicked.connect(self._capture_selected)
-        picker_row.addWidget(capture_btn)
-        ll.addLayout(picker_row)
+        self.live_btn = QPushButton("Live Feed: Off")
+        self.live_btn.setCheckable(True)
+        self.live_btn.toggled.connect(self._toggle_live_feed)
+        top_row.addWidget(self.live_btn)
+        cl.addLayout(top_row)
 
-        self.canvas = ImagePreviewCanvas()
-        self.canvas.mask_added.connect(self._on_mask_added)
-        self.canvas.crop_changed.connect(self._on_crop_changed)
-        ll.addWidget(self.canvas, 1)
-
-        overlay_row = QHBoxLayout()
-        self.mode_none_btn = QPushButton("View")
-        self.mode_mask_btn = QPushButton("Draw Privacy Mask")
-        self.mode_crop_btn = QPushButton("Draw Crop")
-        clear_overlays_btn = QPushButton("Clear Crop/Masks")
-        self.mode_none_btn.clicked.connect(lambda: self.canvas.set_mode("none"))
-        self.mode_mask_btn.clicked.connect(lambda: self.canvas.set_mode("mask"))
-        self.mode_crop_btn.clicked.connect(lambda: self.canvas.set_mode("crop"))
-        clear_overlays_btn.clicked.connect(self._clear_overlays)
-        overlay_row.addWidget(self.mode_none_btn)
-        overlay_row.addWidget(self.mode_mask_btn)
-        overlay_row.addWidget(self.mode_crop_btn)
-        overlay_row.addWidget(clear_overlays_btn)
-        overlay_row.addStretch(1)
-        self.save_images_cb = QCheckBox("Opt in: save redacted images locally")
-        self.save_images_cb.setChecked(False)
-        overlay_row.addWidget(self.save_images_cb)
-        ll.addLayout(overlay_row)
-
-        splitter.addWidget(left)
-
-        # Right column: Task, Proposed Action, Approval Controls, Run History
-        right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(8)
-
-        task_box = QGroupBox("Task")
-        tl = QVBoxLayout(task_box)
+        input_row = QHBoxLayout()
+        input_row.setSpacing(10)
         self.task_input = QPlainTextEdit()
-        self.task_input.setPlaceholderText("Example: Type 'Hello, Founder Labs' into the Practice field and click Save")
-        self.task_input.setMaximumHeight(82)
-        tl.addWidget(self.task_input)
-
-        task_btn_row = QHBoxLayout()
-        self.propose_btn = QPushButton("Ask Gemini for Next Step")
-        self.propose_btn.setStyleSheet(
-            "QPushButton { background: #1d4ed8; color: #ffffff; border: none; font-weight: 600; }"
-            "QPushButton:hover { background: #1e40af; }"
+        self.task_input.setPlaceholderText(
+            "Type a natural-language desktop command (e.g., Click the blank practice field. Type Hello, Founder Labs exactly once. Verify and stop.)"
         )
-        self.propose_btn.clicked.connect(self._on_ask_gemini)
-        task_btn_row.addWidget(self.propose_btn, 1)
-        tl.addLayout(task_btn_row)
-        rl.addWidget(task_box)
+        self.task_input.setFixedHeight(56)
+        input_row.addWidget(self.task_input, 1)
 
-        prop_box = QGroupBox("Proposed Single Action & Approval")
-        pl = QVBoxLayout(prop_box)
-        self.proposal_label = QLabel("No proposed action yet.")
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(6)
+        self.propose_btn = QPushButton("Run / Next Step")
+        self.propose_btn.setObjectName("PrimaryBtn")
+        self.propose_btn.setMinimumSize(148, 36)
+        self.propose_btn.clicked.connect(self._on_ask_gemini)
+        btn_col.addWidget(self.propose_btn)
+
+        cap_btn = QPushButton("Capture Frame")
+        cap_btn.clicked.connect(self._capture_selected)
+        btn_col.addWidget(cap_btn)
+        input_row.addLayout(btn_col)
+        cl.addLayout(input_row)
+
+        # Quick suggestion chips
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        for label, prompt in (
+            (
+                "Greet Practice Lab",
+                "Click the blank practice field. Type Hello, Founder Labs exactly once. Verify the text and stop. Leave Save untouched.",
+            ),
+            (
+                "Guide me on screen",
+                "Highlight the blank practice field using an overlay annotation so I can click it myself.",
+            ),
+            (
+                "Inspect window",
+                "Inspect the active target window and tell me what controls are visible using ask_user.",
+            ),
+        ):
+            chip = QPushButton(label)
+            chip.setObjectName("ChipBtn")
+            chip.clicked.connect(lambda _c=False, p=prompt: self.task_input.setPlainText(p))
+            chips.addWidget(chip)
+        chips.addStretch(1)
+        self.live_cap_label = QLabel("Live API: check model in Permissions")
+        self.live_cap_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        chips.addWidget(self.live_cap_label)
+        cl.addLayout(chips)
+        root.addWidget(cmd_card)
+
+        # Main Split Workspace
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left: Proposed Action Card + Session Feed
+        left_panel = QWidget()
+        lp = QVBoxLayout(left_panel)
+        lp.setContentsMargins(0, 0, 0, 0)
+        lp.setSpacing(10)
+
+        prop_card = QFrame()
+        prop_card.setObjectName("Card")
+        pl = QVBoxLayout(prop_card)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(8)
+        pt = QLabel("PROPOSED ACTION & APPROVAL")
+        pt.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b;")
+        pl.addWidget(pt)
+
+        self.proposal_label = QLabel("No proposed action yet. Enter a command above to start.")
         self.proposal_label.setWordWrap(True)
-        self.proposal_label.setStyleSheet("color: #3f3f46; font-size: 12px;")
+        self.proposal_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         pl.addWidget(self.proposal_label)
 
         self.proposal_json = QPlainTextEdit()
         self.proposal_json.setReadOnly(True)
         self.proposal_json.setMaximumHeight(110)
-        self.proposal_json.setStyleSheet("font-family: Consolas, Menlo, monospace; font-size: 11px;")
+        self.proposal_json.setStyleSheet(
+            "font-family: Consolas, Menlo, monospace; font-size: 11px; color: #a5b4fc;"
+        )
         pl.addWidget(self.proposal_json)
 
         approve_row = QHBoxLayout()
         self.approve_btn = QPushButton("Approve Once")
+        self.approve_btn.setObjectName("SuccessBtn")
         self.approve_btn.setEnabled(False)
-        self.approve_btn.setStyleSheet(
-            "QPushButton { background: #15803d; color: white; border: none; font-weight: 600; }"
-            "QPushButton:disabled { background: #e4e4e7; color: #a1a1aa; }"
-        )
         self.approve_btn.clicked.connect(self._on_approve_once)
         approve_row.addWidget(self.approve_btn)
 
@@ -365,19 +493,181 @@ class MainWindow(QMainWindow):
         self.cancel_btn.clicked.connect(lambda: self._on_reject("cancelled"))
         approve_row.addWidget(self.cancel_btn)
         pl.addLayout(approve_row)
-        rl.addWidget(prop_box)
+        lp.addWidget(prop_card)
 
-        hist_box = QGroupBox("Run History (Current Session)")
-        hl = QVBoxLayout(hist_box)
+        hist_card = QFrame()
+        hist_card.setObjectName("Card")
+        hl = QVBoxLayout(hist_card)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(6)
+        ht = QLabel("LIVE STEP TIMELINE")
+        ht.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b;")
+        hl.addWidget(ht)
         self.history_list = QListWidget()
         hl.addWidget(self.history_list, 1)
-        rl.addWidget(hist_box, 1)
+        lp.addWidget(hist_card, 1)
+        splitter.addWidget(left_panel)
 
-        splitter.addWidget(right)
-        splitter.setSizes([660, 470])
-        layout.addWidget(splitter, 1)
-        return tab
+        # Right: Live Window Monitor + Mask/Crop Controls
+        right_panel = QFrame()
+        right_panel.setObjectName("Card")
+        rp = QVBoxLayout(right_panel)
+        rp.setContentsMargins(14, 12, 14, 12)
+        rp.setSpacing(8)
 
+        mon_hdr = QHBoxLayout()
+        mt = QLabel("TARGET WINDOW MONITOR")
+        mt.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748b;")
+        mon_hdr.addWidget(mt)
+        mon_hdr.addStretch(1)
+        self.telemetry_label = QLabel("Client-only · Overlay ready")
+        self.telemetry_label.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        mon_hdr.addWidget(self.telemetry_label)
+        rp.addLayout(mon_hdr)
+
+        self.canvas = ImagePreviewCanvas()
+        self.canvas.mask_added.connect(self._on_mask_added)
+        self.canvas.crop_changed.connect(self._on_crop_changed)
+        rp.addWidget(self.canvas, 1)
+
+        overlay_row = QHBoxLayout()
+        self.mode_none_btn = QPushButton("View")
+        self.mode_mask_btn = QPushButton("Draw Mask")
+        self.mode_crop_btn = QPushButton("Draw Crop")
+        clear_overlays_btn = QPushButton("Clear Overlays")
+        self.mode_none_btn.clicked.connect(lambda: self.canvas.set_mode("none"))
+        self.mode_mask_btn.clicked.connect(lambda: self.canvas.set_mode("mask"))
+        self.mode_crop_btn.clicked.connect(lambda: self.canvas.set_mode("crop"))
+        clear_overlays_btn.clicked.connect(self._clear_overlays)
+        overlay_row.addWidget(self.mode_none_btn)
+        overlay_row.addWidget(self.mode_mask_btn)
+        overlay_row.addWidget(self.mode_crop_btn)
+        overlay_row.addWidget(clear_overlays_btn)
+        overlay_row.addStretch(1)
+        self.save_images_cb = QCheckBox("Save redacted PNGs")
+        self.save_images_cb.setChecked(False)
+        overlay_row.addWidget(self.save_images_cb)
+        rp.addLayout(overlay_row)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([450, 620])
+        root.addWidget(splitter, 1)
+        return page
+
+    # ------------------------------------------------------------------ Navigation & Modes
+    def _switch_page(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", i == idx)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if idx == 2:
+            self.artifacts_tab.refresh()
+
+    def _set_mode(self, mode: OperatingMode) -> None:
+        if mode in ("approve", "auto") and not self.controller.input_enabled:
+            cap, inp = self.adapter.check_permissions()
+            if cap.state != "granted" or inp.state != "granted" or not self._hotkey_ok:
+                QMessageBox.warning(
+                    self,
+                    "Permissions Required",
+                    "Capture, input, and emergency stop must be ready before enabling Approve or Auto control.",
+                )
+                mode = "preview"
+            else:
+                self.controller.input_enabled = True
+                self.permissions_tab.enable_input_cb.blockSignals(True)
+                self.permissions_tab.enable_input_cb.setChecked(True)
+                self.permissions_tab.enable_input_cb.blockSignals(False)
+        elif mode in ("preview", "guide"):
+            self._auto_loop_active = False
+            self._auto_timer.stop()
+            if mode == "preview":
+                self.controller.input_enabled = False
+                self.permissions_tab.enable_input_cb.blockSignals(True)
+                self.permissions_tab.enable_input_cb.setChecked(False)
+                self.permissions_tab.enable_input_cb.blockSignals(False)
+
+        self._mode = mode
+        self.controller.operating_mode = mode
+        for key, btn in self._mode_buttons.items():
+            btn.setProperty("active", key == mode)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        badge_map = {
+            "preview": ("● PREVIEW MODE", "#fbbf24", "rgba(245,158,11,0.14)", "rgba(245,158,11,0.35)"),
+            "guide": ("● GUIDE OVERLAY", "#22d3ee", "rgba(34,211,238,0.14)", "rgba(34,211,238,0.35)"),
+            "approve": ("● APPROVE EACH", "#4ade80", "rgba(34,197,94,0.14)", "rgba(34,197,94,0.35)"),
+            "auto": ("● AUTO CONTROL", "#a5b4fc", "rgba(99,102,241,0.20)", "rgba(99,102,241,0.50)"),
+        }
+        txt, fg, bg, bd = badge_map[mode]
+        self.mode_pill.setText(txt)
+        self.mode_pill.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {bd};"
+            "padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 11px;"
+        )
+        self.hud.set_state(txt.replace("● ", ""), f"Mode switched to {mode}", fg)
+        if mode == "preview":
+            self.overlay.clear_annotation()
+        self._set_status(f"Operating mode: {mode.upper()}")
+
+    def _on_model_updated(self, model_id: str) -> None:
+        self.model_chip.setText(f"Model: {model_id}")
+        live_info = self.live_bridge.inspect(model_id)
+        self.live_cap_label.setText(
+            "Gemini Live API ready (v1beta)" if live_info.supported else "Fast Gemini structured loop"
+        )
+
+    def _toggle_live_feed(self, enabled: bool) -> None:
+        if enabled:
+            self.live_btn.setText("Live Feed: On (1 FPS)")
+            self._live_timer.start()
+            self._poll_live_frame()
+        else:
+            self.live_btn.setText("Live Feed: Off")
+            self._live_timer.stop()
+
+    def _poll_live_frame(self) -> None:
+        if self._selected_window is None or self._active_worker is not None:
+            return
+        try:
+            frame = self.adapter.capture_window_client(self._selected_window.handle)
+        except CaptureError:
+            return
+        self._last_frame = frame
+        self.canvas.set_image(frame.image)
+        self.canvas.set_overlays(masks=self._masks, crop=self._crop, click_marker=None)
+        self.telemetry_label.setText(
+            f"{frame.geometry.image_width_px}×{frame.geometry.image_height_px} px · "
+            f"{frame.geometry.dpi_scale}× DPI · Live"
+        )
+
+    def _toggle_hud(self) -> None:
+        if self.hud.isVisible():
+            self.hud.hide()
+        else:
+            self.hud.show()
+            self.hud.raise_()
+
+    def _restore_from_hud(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_hud_command(self, cmd: str) -> None:
+        self.task_input.setPlainText(cmd)
+        self._on_ask_gemini()
+
+    # ------------------------------------------------------------------ Keyboard 2x Esc
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            if self.controller.record_escape_press():
+                self._on_emergency_stop()
+                return
+        super().keyPressEvent(event)
+
+    # ------------------------------------------------------------------ Status & Helpers
     def _set_status(self, message: str) -> None:
         self.status_bar.showMessage(redact_secrets(message))
 
@@ -387,17 +677,13 @@ class MainWindow(QMainWindow):
     def _on_input_mode_changed(self, enabled: bool) -> None:
         self.controller.input_enabled = enabled
         if enabled:
-            self.mode_pill.setText("ARMED (APPROVAL REQUIRED)")
-            self.mode_pill.setStyleSheet(
-                "background: #dcfce7; color: #166534; padding: 3px 10px; border-radius: 4px; font-weight: 600; font-size: 11px;"
-            )
-            self._set_status("Input armed: every action still requires explicit single-use approval.")
+            if self._mode == "preview":
+                self._set_mode("approve")
+            self._set_status("Input armed. Choose Approve (step-by-step) or Auto (rapid safe loop).")
         else:
-            self.mode_pill.setText("PREVIEW MODE")
-            self.mode_pill.setStyleSheet(
-                "background: #fef3c7; color: #92400e; padding: 3px 10px; border-radius: 4px; font-weight: 600; font-size: 11px;"
-            )
-            self._set_status("Preview mode active: input disabled.")
+            self._auto_loop_active = False
+            self._auto_timer.stop()
+            self._set_mode("preview")
 
     def _show_practice_window(self) -> None:
         self.practice_window.show()
@@ -416,6 +702,8 @@ class MainWindow(QMainWindow):
 
     def refresh_windows(self) -> None:
         self.adapter.register_excluded_handle(int(self.winId()))
+        self.adapter.register_excluded_handle(self.overlay.window_handle())
+        self.adapter.register_excluded_handle(self.hud.window_handle())
         self.adapter.register_practice_handle(self.practice_window.window_handle())
         self._windows = self.adapter.list_windows()
         self.window_combo.blockSignals(True)
@@ -424,10 +712,7 @@ class MainWindow(QMainWindow):
             tag = " [ELEVATED - BLOCKED]" if w.is_elevated else ""
             self.window_combo.addItem(f"{w.sanitized_label}{tag}", w.handle)
         self.window_combo.blockSignals(False)
-        if self._windows:
-            self._selected_window = self._windows[0]
-        else:
-            self._selected_window = None
+        self._selected_window = self._windows[0] if self._windows else None
 
     def _on_window_selected(self, idx: int) -> None:
         if 0 <= idx < len(self._windows):
@@ -435,24 +720,26 @@ class MainWindow(QMainWindow):
             self._crop = None
             self._masks = []
             self.canvas.set_overlays(masks=[], crop=None, click_marker=None)
+            self.overlay.clear_annotation()
 
     def _on_mask_added(self, rect: CropRect) -> None:
         self._masks.append(rect)
-        self._set_status(f"Added local privacy mask ({rect.width}x{rect.height}px). Applied before upload.")
+        self._set_status(f"Added privacy mask ({rect.width}×{rect.height}px). Applied before upload.")
 
     def _on_crop_changed(self, rect: CropRect) -> None:
         self._crop = rect
-        self._set_status(f"Set local crop ({rect.width}x{rect.height}px).")
+        self._set_status(f"Set local crop ({rect.width}×{rect.height}px).")
 
     def _clear_overlays(self) -> None:
         self._crop = None
         self._masks = []
         self.canvas.set_overlays(masks=[], crop=None, click_marker=None)
-        self._set_status("Cleared local crop and privacy masks.")
+        self.overlay.clear_annotation()
+        self._set_status("Cleared local crop, masks, and screen annotation.")
 
     def _capture_selected(self) -> CapturedFrame | None:
         if self._selected_window is None:
-            self._set_status("Select a target window first (or click Open Practice Window).")
+            self._set_status("Select a target window first (or click Open Practice Lab).")
             return None
         try:
             frame = self.adapter.capture_window_client(self._selected_window.handle)
@@ -463,16 +750,17 @@ class MainWindow(QMainWindow):
         self._last_frame = frame
         self.canvas.set_image(frame.image)
         self.canvas.set_overlays(masks=self._masks, crop=self._crop, click_marker=None)
-        self._set_status(
-            f"Captured {frame.geometry.image_width_px}x{frame.geometry.image_height_px} client frame "
-            f"(DPI scale {frame.geometry.dpi_scale}x)."
+        self.telemetry_label.setText(
+            f"{frame.geometry.image_width_px}×{frame.geometry.image_height_px} px · "
+            f"{frame.geometry.dpi_scale}× DPI · Client-only"
         )
         return frame
 
+    # ------------------------------------------------------------------ Execution Flow
     def _on_ask_gemini(self) -> None:
         task = self.task_input.toPlainText().strip()
         if not task:
-            QMessageBox.information(self, "Task Required", "Enter a short task description first.")
+            QMessageBox.information(self, "Command Required", "Enter a desktop command first.")
             return
         if self._selected_window is None:
             QMessageBox.information(self, "Window Required", "Select an ordinary target window first.")
@@ -481,42 +769,48 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Gemini Not Selected",
-                "No Gemini model is selected. Open the 'Permissions & Gemini' tab, add your Gemini API key, "
+                "No Gemini model is selected. Open 'Permissions & Gemini', add your Gemini API key, "
                 "click 'List Available Models', and select a Gemini model.\n\n"
                 "Automatic provider switching is disabled; AI work is paused.",
             )
             return
 
-        # Fresh client-only capture
         frame = self._capture_selected()
         if frame is None:
             return
-
         outgoing_img, _ = apply_crop_and_masks(frame.image, crop=self._crop, masks=self._masks)
 
-        # Explicit outgoing consent dialog
-        consent = OutgoingConsentDialog(
-            image=outgoing_img,
-            task=task,
-            model_id=self.gemini.selected_model,
-            destination=GEMINI_API_DESTINATION,
-            parent=self,
-        )
-        if consent.exec() != QDialog.DialogCode.Accepted:
-            self._set_status("Upload cancelled; no image sent to Gemini.")
-            return
+        # In Preview / Guide / Approve modes, show explicit outgoing consent dialog on each step
+        if self._mode != "auto" or not self._auto_loop_active:
+            consent = OutgoingConsentDialog(
+                image=outgoing_img,
+                task=task,
+                model_id=self.gemini.selected_model,
+                destination=GEMINI_API_DESTINATION,
+                parent=self,
+            )
+            if consent.exec() != QDialog.DialogCode.Accepted:
+                self._set_status("Upload cancelled; no image sent to Gemini.")
+                return
 
-        if self.controller.active_run is None or self.controller.stopped or bool(self.controller.active_run.ended_at):
+        if (
+            self.controller.active_run is None
+            or self.controller.stopped
+            or bool(self.controller.active_run.ended_at)
+        ):
             try:
                 run = self.controller.start_run(
                     task=task,
                     window=self._selected_window,
                     save_images_opted_in=self.save_images_cb.isChecked(),
                 )
-                self._append_history(f"Started run {run.run_id} ({run.model_id})")
+                self._append_history(f"▶ Started run {run.run_id} ({run.model_id} · {self._mode})")
             except (InputBlockedError, GeminiUnavailableError) as exc:
                 QMessageBox.warning(self, "Cannot Start Run", str(exc))
                 return
+
+        if self._mode == "auto":
+            self._auto_loop_active = True
 
         self.controller.paused = False
         gen = self.controller.generation
@@ -525,7 +819,8 @@ class MainWindow(QMainWindow):
         masks_copy = list(self._masks)
 
         self.propose_btn.setEnabled(False)
-        self._set_status("Requesting one step from Gemini (off UI thread)...")
+        self.hud.set_state("THINKING", f"Gemini planning: {task[:40]}", "#6366f1")
+        self._set_status("Requesting next step from Gemini (off UI thread)...")
 
         def _work() -> object:
             return self.controller.prepare_step_with_gemini(
@@ -542,28 +837,102 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_gemini_step_failed)
         worker.start()
 
+    def _auto_next_step(self) -> None:
+        if not self._auto_loop_active or self.controller.stopped or self.controller.paused:
+            return
+        if self.controller.detect_cursor_takeover():
+            self.controller.pause("Human cursor takeover detected — paused.")
+            self._auto_loop_active = False
+            self.overlay.clear_annotation()
+            self._append_history("✋ Human moved mouse — paused and returned control.")
+            self.hud.set_state("PAUSED", "Human cursor takeover detected", "#f59e0b")
+            self._set_status("Human cursor takeover detected — automation paused.")
+            return
+        self._on_ask_gemini()
+
+    def _show_overlay_for_action(self, action: PlannedAction, token: ApprovalToken | None) -> None:
+        if self._last_frame is None or action.x is None or action.y is None:
+            return
+        crop = token.crop if token is not None else (self._crop or CropRect(0, 0, self._last_frame.image.width, self._last_frame.image.height))
+        sx, sy = crop_norm_to_screen_point(action.x, action.y, crop, self._last_frame.geometry)
+        bw = int(action.box_w * self._last_frame.geometry.client_width_logical) if action.box_w else None
+        bh = int(action.box_h * self._last_frame.geometry.client_height_logical) if action.box_h else None
+        color = "#22d3ee" if (self._mode == "guide" or action.action == "highlight") else "#6366f1"
+        self.overlay.show_annotation(
+            geometry=self._last_frame.geometry,
+            screen_x=sx,
+            screen_y=sy,
+            label=f"{action.action} · {action.target}",
+            box_w_px=bw,
+            box_h_px=bh,
+            color=color,
+        )
+
     def _on_gemini_step_ready(self, result: object) -> None:
         self.propose_btn.setEnabled(True)
-        action, token, _redacted_crop, msg = result  # type: ignore[misc]
+        self._active_worker = None
+        action, token, redacted_crop, msg = result  # type: ignore[misc]
         self._set_status(msg)
         self.artifacts_tab.refresh()
 
         if action is None:
-            self._append_history(msg)
+            self._auto_loop_active = False
+            self._append_history(f"■ {msg}")
             self._set_approval_buttons(False)
+            self.hud.set_state("STOPPED", msg, "#ef4444")
             return
 
         self.proposal_json.setPlainText(json.dumps(action.model_dump(exclude_none=True), indent=2))
 
         if token is None:
+            self._auto_loop_active = False
+            self.overlay.clear_annotation()
             self.proposal_label.setText(f"<b>{action.action.upper()}</b>: {msg}")
-            self._append_history(f"{action.action}: {msg}")
+            self._append_history(f"✓ {action.action}: {msg}")
             self._set_approval_buttons(False)
+            self.hud.set_state("DONE" if action.action == "done" else "PAUSED", msg, "#22c55e")
             return
 
+        self._show_overlay_for_action(action, token)
+
+        # Guide mode or highlight action: show on-screen overlay ONLY, never send input!
+        if self._mode == "guide" or action.action == "highlight":
+            if self._selected_window is not None:
+                step = self.controller.execute_guide_highlight(
+                    action=action,
+                    window=self._selected_window,
+                    redacted_crop=redacted_crop,
+                )
+                self._append_history(f"◎ Guided #{step.step_index}: {action.target} (no input sent)")
+            token.revoked = True
+            self.proposal_label.setText(
+                f"<b>GUIDE OVERLAY</b> on <b>{action.target}</b><br>{action.reason}<br>"
+                "<span style='color:#22d3ee;'>No mouse or keyboard input was sent — follow the overlay manually.</span>"
+            )
+            self._set_approval_buttons(False)
+            self.hud.set_state("GUIDING", f"Pointing at: {action.target}", "#22d3ee")
+            self.artifacts_tab.refresh()
+            return
+
+        # Autonomous safe mode: check cursor takeover, execute once, schedule next step!
+        if self._mode == "auto" and self._auto_loop_active and self._selected_window is not None:
+            if self.controller.detect_cursor_takeover():
+                token.revoked = True
+                self._auto_loop_active = False
+                self.controller.pause("Human cursor takeover detected.")
+                self._append_history("✋ Human moved mouse — auto loop paused.")
+                self.hud.set_state("PAUSED", "Human cursor takeover", "#f59e0b")
+                return
+            self._pending_token = token
+            self._pending_action = action
+            self._on_approve_once()
+            if not self.controller.paused and not self.controller.stopped and self._auto_loop_active:
+                self._auto_timer.start(350)
+            return
+
+        # Standard Approve / Preview single-action binding UI
         self._pending_token = token
         self._pending_action = action
-
         marker = (action.x, action.y) if (action.x is not None and action.y is not None) else None
         self.canvas.set_overlays(
             masks=self._masks,
@@ -572,30 +941,34 @@ class MainWindow(QMainWindow):
             marker_is_crop_relative=True,
         )
 
-        effect = action.expected_change
         extra = ""
         if action.text is not None:
-            extra = f"<br><b>Exact text to type:</b> <code>{action.text}</code>"
+            extra = f"<br><b>Exact text:</b> <code>{action.text}</code>"
+        elif action.key is not None:
+            extra = f"<br><b>Safe key:</b> <code>{action.key}</code>"
         elif action.scroll_delta is not None:
             extra = f"<br><b>Scroll delta:</b> <code>{action.scroll_delta}</code>"
         elif marker is not None:
-            extra = f"<br><b>Click marker:</b> x={marker[0]:.3f}, y={marker[1]:.3f} (red crosshair)"
+            extra = f"<br><b>Target point:</b> x={marker[0]:.3f}, y={marker[1]:.3f}"
 
         self.proposal_label.setText(
-            f"<b>Target:</b> {self._selected_window.sanitized_label if self._selected_window else 'n/a'} "
-            f"— {action.target}<br>"
-            f"<b>Action:</b> <code>{action.action}</code> | <b>Expected change:</b> {effect}"
-            f"{extra}<br>"
-            f"<b>Reason:</b> {action.reason}"
+            f"<b>Target:</b> {self._selected_window.sanitized_label if self._selected_window else 'n/a'} — {action.target}<br>"
+            f"<b>Action:</b> <code>{action.action}</code> · <b>Expected:</b> {action.expected_change}"
+            f"{extra}<br><b>Reason:</b> {action.reason}"
         )
+        self.hud.set_state("AWAITING APPROVAL", f"{action.action} on {action.target}", "#f59e0b")
         self._set_approval_buttons(True)
 
     def _on_gemini_step_failed(self, err: str) -> None:
         self.propose_btn.setEnabled(True)
+        self._active_worker = None
+        self._auto_loop_active = False
         self._set_approval_buttons(False)
+        self.overlay.clear_annotation()
         self.controller.pause(err)
-        self._append_history(f"AI paused: {err}")
+        self._append_history(f"⚠ AI paused: {err}")
         self._set_status(f"AI paused: {err}")
+        self.hud.set_state("PAUSED", "Gemini unavailable", "#ef4444")
         QMessageBox.warning(self, "Gemini Error — AI Paused", err)
 
     def _set_approval_buttons(self, enabled: bool) -> None:
@@ -610,7 +983,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Preview Mode Active",
-                "Input is currently disabled. Enable 'Enable single-action approved input' in Permissions & Gemini to execute.",
+                "Input is currently disabled. Switch to Approve/Auto or enable input in Permissions & Gemini.",
             )
             return
 
@@ -628,10 +1001,12 @@ class MainWindow(QMainWindow):
                 action=action,
                 window=win,
                 masks=masks,
-                allow_gemini_verify=True,
+                allow_gemini_verify=(self._mode != "auto"),
             )
         except InputBlockedError as exc:
-            self._append_history(f"Blocked/invalidated: {exc}")
+            self._auto_loop_active = False
+            self.overlay.clear_annotation()
+            self._append_history(f"⊘ Blocked: {exc}")
             self._set_status(str(exc))
             QMessageBox.warning(self, "Action Not Executed", str(exc))
             self.artifacts_tab.refresh()
@@ -641,35 +1016,49 @@ class MainWindow(QMainWindow):
             self.canvas.set_image(after_crop)
             self.canvas.set_overlays(masks=[], crop=None, click_marker=None)
         self._append_history(
-            f"Step {step.step_index}: {step.action_type} -> {step.verification_status} ({step.verification_evidence[:60]})"
+            f"✓ #{step.step_index} {step.action_type} → {step.verification_status} ({step.verification_evidence[:56]})"
         )
-        self._set_status(f"Step {step.step_index} verified: {step.verification_status}")
+        self._set_status(f"Step #{step.step_index} verified: {step.verification_status}")
+        self.hud.set_state("ACTIVE", f"#{step.step_index} {step.action_type}: {step.verification_status}", "#22c55e")
         self.artifacts_tab.refresh()
 
     def _on_reject(self, decision: str) -> None:
+        self._auto_loop_active = False
         self._pending_token = None
         self._pending_action = None
         self._set_approval_buttons(False)
+        self.overlay.clear_annotation()
         self.canvas.set_overlays(masks=self._masks, crop=self._crop, click_marker=None)
         self.controller.reject_pending(decision)
-        self._append_history(f"Action {decision}; zero input dispatched.")
+        self._append_history(f"✕ Action {decision}; zero input dispatched.")
         self._set_status(f"Action {decision}; no input sent.")
+        self.hud.set_state("PAUSED", f"Action {decision}", "#f59e0b")
         self.artifacts_tab.refresh()
 
     def _on_pause(self) -> None:
+        self._auto_loop_active = False
+        self._auto_timer.stop()
         self._set_approval_buttons(False)
+        self.overlay.clear_annotation()
         self.controller.pause("Paused by user.")
-        self._append_history("Paused.")
+        self._append_history("⏸ Paused.")
         self._set_status("Paused. Pending approvals revoked.")
+        self.hud.set_state("PAUSED", "Paused by user", "#f59e0b")
         self.artifacts_tab.refresh()
 
     def _on_emergency_stop(self) -> None:
+        self._auto_loop_active = False
+        self._auto_timer.stop()
+        self._live_timer.stop()
+        self.live_btn.setChecked(False)
         self._set_approval_buttons(False)
         self._pending_token = None
         self._pending_action = None
+        self.overlay.clear_annotation()
         self.controller.emergency_stop("Emergency stop triggered.")
-        self._append_history("EMERGENCY STOP — pending work cancelled & held inputs released.")
+        self._append_history("■ EMERGENCY STOP — cancelled work & released inputs.")
         self._set_status("EMERGENCY STOP triggered. Held inputs released; late responses discarded.")
+        self.hud.set_state("STOPPED", "Emergency stop triggered", "#ef4444")
         self.artifacts_tab.refresh()
 
     def _test_hotkey(self) -> None:
@@ -677,7 +1066,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Emergency Stop Test",
-                f"{self._hotkey_msg}\n\nPress {DEFAULT_HOTKEY_LABEL} at any time to immediately stop pending actions and release held inputs.",
+                f"{self._hotkey_msg}\n\nPress {DEFAULT_HOTKEY_LABEL} or double-press Esc at any time to stop immediately.",
             )
         else:
             QMessageBox.warning(
@@ -688,8 +1077,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         try:
+            self._auto_timer.stop()
+            self._live_timer.stop()
             self.controller.emergency_stop("Window closed.")
             self.adapter.unregister_emergency_hotkey()
+            self.overlay.close()
+            self.hud.close()
             self.practice_window.close()
         except Exception:
             pass

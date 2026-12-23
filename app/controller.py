@@ -65,6 +65,10 @@ class RunController:
         self.stopped = False
         self.input_enabled = False  # Always starts in preview mode (prompt rule 16)
         self.stop_mechanism_ok = True
+        self.operating_mode: str = "preview"  # preview | guide | approve | auto
+        self.last_agent_cursor: tuple[int, int] | None = None
+        self._last_esc_ts: float = 0.0
+        self.cursor_takeover_threshold_px: int = 28
 
         self.active_run: RunRecord | None = None
         self.run_started_monotonic: float = 0.0
@@ -141,6 +145,7 @@ class RunController:
                 self.pending_token = None
             self.pending_action = None
             self.pending_crop_image = None
+            self.last_agent_cursor = None
             run = self.active_run
             if run is not None:
                 run.ended_at = utc_now_iso()
@@ -296,6 +301,60 @@ class RunController:
             run.stop_reason = "Action rejected by user." if decision == "rejected" else "Action cancelled by user."
             self.artifacts.save_run(run)
 
+    def record_escape_press(self, now: float | None = None) -> bool:
+        """Skydive-style double-press Esc stop trigger (twice within 0.65 seconds)."""
+        ts = time.monotonic() if now is None else now
+        if self._last_esc_ts > 0.0 and (ts - self._last_esc_ts) <= 0.65:
+            self._last_esc_ts = 0.0
+            self.emergency_stop("Stopped by double-press Esc emergency trigger.")
+            return True
+        self._last_esc_ts = ts
+        return False
+
+    def detect_cursor_takeover(self) -> bool:
+        """Return True if the human physically moved the mouse away from the agent's last position."""
+        if self.last_agent_cursor is None:
+            return False
+        cur = self.adapter.get_cursor_position()
+        if cur is None:
+            return False
+        dx = abs(cur[0] - self.last_agent_cursor[0])
+        dy = abs(cur[1] - self.last_agent_cursor[1])
+        return (dx * dx + dy * dy) ** 0.5 > self.cursor_takeover_threshold_px
+
+    def execute_guide_highlight(
+        self,
+        *,
+        action: PlannedAction,
+        window: WindowInfo,
+        redacted_crop: Image.Image,
+    ) -> StepRecord:
+        """Record a Skydive Guide Mode highlight step without dispatching any OS input."""
+        run = self.active_run
+        if run is None:
+            raise RuntimeError("No active run.")
+        step_idx = len(run.steps) + 1
+        before_rel = self.artifacts.save_step_image(run, step_idx, "before", redacted_crop)
+        step = StepRecord(
+            step_index=step_idx,
+            timestamp=utc_now_iso(),
+            action_type=action.action,
+            target=action.target,
+            expected_change=action.expected_change,
+            reason=action.reason,
+            sanitized_payload=sanitize_action_payload(action),
+            approval_decision="guided_only",
+            verification_status="passed",
+            verification_evidence="On-screen highlight overlay displayed (zero OS input dispatched).",
+            before_image_rel=before_rel,
+        )
+        run.steps.append(step)
+        self.recent_verified_steps.append(
+            f"Step {step_idx}: guided '{action.target}' via overlay (no click sent)."
+        )
+        self.artifacts.save_run(run)
+        return step
+
     def execute_approved_once(
         self,
         *,
@@ -372,6 +431,7 @@ class RunController:
         with self._lock:
             self.pending_token = None
             self.pending_action = None
+            self.last_agent_cursor = None
 
         before_crop, _ = apply_crop_and_masks(current_frame.image, crop=token.crop, masks=masks)
         practice_before = (
@@ -385,13 +445,26 @@ class RunController:
             assert action.x is not None and action.y is not None
             sx, sy = crop_norm_to_screen_point(action.x, action.y, token.crop, current_frame.geometry)
             self.adapter.click_screen(sx, sy)
+            self.last_agent_cursor = (sx, sy)
+        elif action.action == "double_click":
+            assert action.x is not None and action.y is not None
+            sx, sy = crop_norm_to_screen_point(action.x, action.y, token.crop, current_frame.geometry)
+            self.adapter.double_click_screen(sx, sy)
+            self.last_agent_cursor = (sx, sy)
         elif action.action == "type_text":
             assert action.text is not None
             self.adapter.type_unicode_text(action.text)
+        elif action.action == "press_key":
+            assert action.key is not None
+            self.adapter.press_safe_key(action.key)
+        elif action.action == "highlight":
+            # Highlight never dispatches OS input
+            pass
         elif action.action == "scroll":
             assert action.scroll_delta is not None
             if action.x is not None and action.y is not None:
                 sx, sy = crop_norm_to_screen_point(action.x, action.y, token.crop, current_frame.geometry)
+                self.last_agent_cursor = (sx, sy)
             else:
                 sx, sy = None, None
             self.adapter.scroll_at(sx, sy, action.scroll_delta)

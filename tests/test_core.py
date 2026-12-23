@@ -529,3 +529,119 @@ def test_practice_window_deterministic_verification_and_artifacts(tmp_path: Path
     os.utime(old_folder, (old_ts, old_ts))
     assert store.cleanup_expired() == 1
     assert store.list_runs() == []
+
+
+# 9. Skydive-style primitives: highlight, double_click, safe press_key, 2x Esc, cursor takeover, Live bridge
+def test_skydive_actions_schema_and_key_allowlist():
+    h = parse_planned_action({
+        "action": "highlight",
+        "target": "Save button",
+        "x": 0.8,
+        "y": 0.5,
+        "box_w": 0.16,
+        "box_h": 0.12,
+        "expected_change": "Overlay points to Save button",
+        "reason": "Guide the user visually",
+    })
+    assert h.action == "highlight" and h.box_w == 0.16
+
+    dc = parse_planned_action({
+        "action": "double_click",
+        "target": "Document item",
+        "x": 0.3,
+        "y": 0.4,
+        "expected_change": "Item opens",
+        "reason": "Open selected file",
+    })
+    assert dc.action == "double_click"
+
+    pk = parse_planned_action({
+        "action": "press_key",
+        "target": "Search field",
+        "key": "enter",
+        "expected_change": "Search executes",
+        "reason": "Confirm query",
+    })
+    assert pk.key == "enter"
+
+    for bad_key in ("alt+f4", "win+r", "ctrl+alt+del", "delete", "super"):
+        with pytest.raises(ValueError):
+            parse_planned_action({
+                "action": "press_key",
+                "target": "Window",
+                "key": bad_key,
+                "expected_change": "bad",
+                "reason": "bad",
+            })
+
+
+def test_double_escape_and_cursor_takeover(tmp_path: Path):
+    cursor_pos = {"pt": (100, 100)}
+
+    class _CursorFakeAdapter(FakeAdapter):
+        def get_cursor_position(self):
+            return cursor_pos["pt"]
+
+    adapter = _CursorFakeAdapter()
+    creds = CredentialStore()
+    creds.set_key("test-memory-key-1234", memory_only=True)
+    gemini = GeminiAssistantClient(client_factory=lambda _k: None)
+    gemini.select_model("gemini-2.5-flash")
+    ctrl = RunController(
+        adapter=adapter,
+        credentials=creds,
+        gemini=gemini,
+        artifacts=ArtifactStore(runs_dir=tmp_path / "runs"),
+    )
+
+    # Slow double-Esc must NOT trigger emergency stop
+    assert ctrl.record_escape_press(now=1.0) is False
+    assert ctrl.record_escape_press(now=2.2) is False
+    assert ctrl.stopped is False
+
+    # Fast double-Esc (within 0.65s) triggers emergency stop & releases inputs
+    assert ctrl.record_escape_press(now=3.1) is False
+    assert ctrl.record_escape_press(now=3.4) is True
+    assert ctrl.stopped is True
+    assert adapter.released_count == 1
+
+    # Human cursor takeover detection
+    ctrl.last_agent_cursor = (100, 100)
+    cursor_pos["pt"] = (108, 105)  # small jitter -> False
+    assert ctrl.detect_cursor_takeover() is False
+    cursor_pos["pt"] = (220, 180)  # human moved mouse -> True
+    assert ctrl.detect_cursor_takeover() is True
+
+
+def test_guide_mode_and_live_bridge(tmp_path: Path):
+    from app.live_session import GeminiLiveBridge
+
+    adapter = FakeAdapter()
+    creds = CredentialStore()
+    creds.set_key("test-memory-key-1234", memory_only=True)
+    gemini = GeminiAssistantClient(client_factory=lambda _k: None)
+    gemini.select_model("gemini-2.5-flash")
+    store = ArtifactStore(runs_dir=tmp_path / "runs")
+    ctrl = RunController(adapter=adapter, credentials=creds, gemini=gemini, artifacts=store)
+
+    win = _make_window()
+    run = ctrl.start_run(task="Guide me", window=win)
+    act = PlannedAction(
+        action="highlight",
+        target="Practice field",
+        x=0.4,
+        y=0.5,
+        box_w=0.3,
+        box_h=0.1,
+        expected_change="User sees highlight",
+        reason="Point at input box",
+    )
+    step = ctrl.execute_guide_highlight(action=act, window=win, redacted_crop=_make_sample_img())
+    assert step.approval_decision == "guided_only"
+    assert adapter.clicks == [] and adapter.typed == []
+
+    bridge = GeminiLiveBridge()
+    assert bridge.inspect("gemini-2.5-flash").supported is False
+    assert bridge.inspect("gemini-2.5-flash-live").supported is True
+    assert bridge.inspect("gemini-2.5-flash").sdk_ready is True
+

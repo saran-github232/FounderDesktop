@@ -125,8 +125,18 @@ class DesktopAdapter(ABC):
     @abstractmethod
     def click_screen(self, x: int, y: int) -> None: ...
 
+    def double_click_screen(self, x: int, y: int) -> None:
+        self.click_screen(x, y)
+        self.click_screen(x, y)
+
     @abstractmethod
     def type_unicode_text(self, text: str) -> None: ...
+
+    def press_safe_key(self, key: str) -> None:
+        raise InputBlockedError(f"Safe key '{key}' is not implemented on this adapter.")
+
+    def get_cursor_position(self) -> tuple[int, int] | None:
+        return None
 
     @abstractmethod
     def scroll_at(self, x: int | None, y: int | None, delta: int) -> None: ...

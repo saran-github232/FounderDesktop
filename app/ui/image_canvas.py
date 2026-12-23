@@ -143,19 +143,19 @@ class ImagePreviewCanvas(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(238, 240, 244))
+        painter.fillRect(self.rect(), QColor("#0d1018"))
 
         if self._pixmap is None or self._pixmap.isNull():
-            painter.setPen(QColor(110, 118, 130))
+            painter.setPen(QColor("#64748b"))
             painter.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,
-                "No frame captured yet. Select a window and click Capture Preview.",
+                "No live feed yet — select a window and click Capture or toggle Live Feed.",
             )
             return
 
         self._draw_rect = self._compute_image_rect()
-        painter.setPen(QPen(QColor(195, 200, 210), 1))
+        painter.setPen(QPen(QColor("#2a3347"), 1))
         painter.drawRect(self._draw_rect.adjusted(-1, -1, 0, 0))
         painter.drawPixmap(self._draw_rect, self._pixmap)
 
