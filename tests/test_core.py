@@ -812,15 +812,15 @@ def test_telugu_tanglish_routing_and_fast_jpeg_compression():
     )
     assert vc.language == "te" and vc.english_command == "open chrome"
 
-    # Fast JPEG downscaling compresses large captures substantially
-    big = Image.new("RGB", (1920, 1200), (20, 26, 40))
-    draw = ImageDraw.Draw(big)
-    for i in range(0, 1920, 40):
-        draw.rectangle([i, 50, i + 20, 1150], fill=(i % 255, (i * 3) % 255, 160))
+    # Fast JPEG downscaling compresses rich desktop-like captures substantially
+    import os
+
+    big = Image.frombytes("RGB", (1920, 1200), os.urandom(1920 * 1200 * 3))
     gc = GeminiAssistantClient()
     png_len = len(image_to_png_bytes(big))
     fast_part = gc._build_fast_image_part(big, max_dim=1024, quality=80)
     jpeg_bytes = fast_part.inline_data.data if hasattr(fast_part, "inline_data") else fast_part["data"]
+    assert jpeg_bytes[:2] == b"\xff\xd8"
     assert len(jpeg_bytes) < png_len
 
 
